@@ -26,21 +26,28 @@ export class ServerSentEventDecoder {
 
   /** 输入一段已解码的文本，返回其中完整的事件 */
   push(text: string): ServerSentEvent[] {
+    // 把新到的文本接到上次未处理完的尾巴后面
     this.buffer += text
     const events: ServerSentEvent[] = []
+    // 当前行在 buffer 里的起始下标
     let lineStart = 0
+    // 全局正则会记住上次匹配位置，每次 push 先重置
     LINE_BREAK.lastIndex = 0
+    // 在 buffer 里依次找出每一个换行符（\r\n / \r / \n）
     for (let match = LINE_BREAK.exec(this.buffer); match; match = LINE_BREAK.exec(this.buffer)) {
-      // 结尾的 CR 可能是 CRLF 的前半，等下一段再判断
+      // 若 buffer 以单独的 \r 结尾，可能是下一段才到的 \n 组成的 CRLF，先留着不切
       if (match[0] === '\r' && LINE_BREAK.lastIndex === this.buffer.length) {
         break
       }
+      // 取出换行符之前的一行（不含换行），交给字段解析；空行会派发事件
       const event = this.processLine(this.buffer.slice(lineStart, match.index))
       if (event) {
         events.push(event)
       }
+      // 下一行从换行符之后开始
       lineStart = LINE_BREAK.lastIndex
     }
+    // 未形成完整行的尾巴留在 buffer，等下次 push 再拼
     this.buffer = this.buffer.slice(lineStart)
     return events
   }
