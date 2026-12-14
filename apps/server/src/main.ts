@@ -2,7 +2,7 @@
 /* oxlint-disable no-console -- 进程入口需要向终端输出启动信息 */
 import 'dotenv/config'
 import { serve } from '@hono/node-server'
-import { serverApp } from './app.js'
+import { createApp } from './app.js'
 import { ConfigError, loadConfig } from './config.js'
 
 let config
@@ -21,6 +21,8 @@ const { port } = config
 
 console.log(`Server is running on http://${hostname}:${port}`)
 
-serve({ fetch: serverApp.fetch, hostname, port }, (info) => {
+const app = createApp({ getApiKey: () => config.apiKey })
+
+serve({ fetch: app.fetch, hostname, port }, (info) => {
   console.log(`Server listening on http://localhost:${info.port}`)
 })
