@@ -1,0 +1,142 @@
+{
+  "id": "pump",
+  "theme": "paper",
+  "size": [
+    1180,
+    620
+  ],
+  "caption": "流量控制在每一跳各自成立：provider→server、server→web 两段各自是 pull 泵 + 取消级联。两段用同一个机制实现（一个工具函数），取消信号沿链全程传播——用户点停止，三层内 DeepSeek 停止计费。",
+  "nodes": [
+    {
+      "id": "hop2",
+      "kind": "card",
+      "x": 60,
+      "y": 60,
+      "w": 300,
+      "h": 110,
+      "num": "跳 2",
+      "tint": "amber",
+      "title": "server → web",
+      "body": "AgentEvent SSE 泵\n下游=浏览器，上游=loop 产出"
+    },
+    {
+      "id": "hop1",
+      "kind": "card",
+      "x": 500,
+      "y": 60,
+      "w": 300,
+      "h": 110,
+      "num": "跳 1",
+      "tint": "amber",
+      "title": "provider → server",
+      "body": "native SSE 泵\n下游=适配层，上游=DeepSeek socket"
+    },
+    {
+      "id": "ds",
+      "kind": "card",
+      "x": 900,
+      "y": 60,
+      "w": 200,
+      "h": 90,
+      "title": "DeepSeek",
+      "body": "SSE 产生方"
+    },
+    {
+      "id": "close",
+      "kind": "diamond",
+      "x": 60,
+      "y": 320,
+      "w": 200,
+      "h": 110,
+      "title": "用户点停止",
+      "body": "或关页面"
+    },
+    {
+      "id": "c2",
+      "kind": "card",
+      "x": 340,
+      "y": 330,
+      "w": 210,
+      "h": 100,
+      "tint": "amber",
+      "title": "跳 2 cancel",
+      "body": "loop 收到中止信号"
+    },
+    {
+      "id": "c1",
+      "kind": "card",
+      "x": 630,
+      "y": 330,
+      "w": 210,
+      "h": 100,
+      "tint": "amber",
+      "title": "跳 1 cancel",
+      "body": "reader.cancel() 级联"
+    },
+    {
+      "id": "stop",
+      "kind": "card",
+      "x": 920,
+      "y": 330,
+      "w": 190,
+      "h": 100,
+      "title": "上游中止",
+      "body": "socket 关闭\n计费停止"
+    },
+    {
+      "id": "bp",
+      "kind": "callout",
+      "x": 630,
+      "y": 490,
+      "w": 480,
+      "h": 100,
+      "title": "背压在每跳各自白捡",
+      "body": "浏览器读得慢 → 跳 2 pull 不调用 → loop 事件积压 → loop 停止向适配层拉取 → 跳 1 pull 不调用 → DeepSeek TCP 缓冲满自然减速。全程无一行显式缓冲管理代码。"
+    }
+  ],
+  "edges": [
+    {
+      "from": "hop2",
+      "to": "hop1",
+      "label": "pull",
+      "tint": "muted"
+    },
+    {
+      "from": "hop1",
+      "to": "ds",
+      "label": "pull",
+      "tint": "muted"
+    },
+    {
+      "from": "close",
+      "to": "c2",
+      "tint": "amber"
+    },
+    {
+      "from": "c2",
+      "to": "c1",
+      "tint": "amber"
+    },
+    {
+      "from": "c1",
+      "to": "stop",
+      "tint": "amber"
+    },
+    {
+      "from": "hop2",
+      "to": "c2",
+      "dashed": true,
+      "tint": "muted",
+      "from_side": "bottom",
+      "to_side": "top"
+    },
+    {
+      "from": "hop1",
+      "to": "c1",
+      "dashed": true,
+      "tint": "muted",
+      "from_side": "bottom",
+      "to_side": "top"
+    }
+  ]
+}

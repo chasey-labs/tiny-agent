@@ -1,0 +1,186 @@
+<!--reportkit
+{
+  "title": "tiny-agent 流式架构设计：三级事件归一化",
+  "kicker": "design · 方案设计",
+  "subtitle": "Provider 协议在适配层归一化为 ModelEvent，Agent loop 产出面向 UI 的 AgentEvent——前端渲染的是 Agent 的行为流，不是一段文本。streaming-only，没有非流式路径。",
+  "meta": [
+    "chasey-labs/tiny-agent issue #8（含 #9 方向修订）",
+    "2026-12-14",
+    "状态：评审稿 v2（按 Agent 项目定位重写）"
+  ],
+  "lang": "zh-CN",
+  "theme": "auto"
+}
+-->
+<nav class="rk-bento" aria-label="章节导航">
+  <a class="rk-bento-card" href="#s1"><span class="rk-bento-title">结论</span><span class="rk-bento-desc">一句话结论与三条依据</span><span class="rk-bento-arrow" aria-hidden="true">→</span></a>
+  <a class="rk-bento-card" href="#s2"><span class="rk-bento-title">总览</span><span class="rk-bento-desc">三层架构与全局图</span><span class="rk-bento-arrow" aria-hidden="true">→</span></a>
+  <a class="rk-bento-card" href="#s3"><span class="rk-bento-title">一次完整走查</span><span class="rk-bento-desc">真实输入逐步走一遍</span><span class="rk-bento-arrow" aria-hidden="true">→</span></a>
+  <a class="rk-bento-card" href="#s4"><span class="rk-bento-title">关键机制</span><span class="rk-bento-desc">归一化、泵、终界</span><span class="rk-bento-arrow" aria-hidden="true">→</span></a>
+  <a class="rk-bento-card" href="#s5"><span class="rk-bento-title">协议事实</span><span class="rk-bento-desc">DeepSeek 事件、状态码、错误帧</span><span class="rk-bento-arrow" aria-hidden="true">→</span></a>
+  <a class="rk-bento-card" href="#s6"><span class="rk-bento-title">兜底矩阵</span><span class="rk-bento-desc">出错时各层怎么兜</span><span class="rk-bento-arrow" aria-hidden="true">→</span></a>
+  <a class="rk-bento-card" href="#s7"><span class="rk-bento-title">验收与可观测</span><span class="rk-bento-desc">机器可读证据在哪</span><span class="rk-bento-arrow" aria-hidden="true">→</span></a>
+  <a class="rk-bento-card" href="#s8"><span class="rk-bento-title">推进与边界</span><span class="rk-bento-desc">分几步落地、不做什么</span><span class="rk-bento-arrow" aria-hidden="true">→</span></a>
+  <a class="rk-bento-card" href="#s9"><span class="rk-bento-title">附录</span><span class="rk-bento-desc">文件布局与证据清单</span><span class="rk-bento-arrow" aria-hidden="true">→</span></a>
+</nav>
+
+<section class="rk-sheet">
+  <h2 id="s1" data-answer="选了什么方案、为什么，依据是哪几条？">结论</h2>
+  <div class="rk-verdict">
+    <p class="rk-verdict-title">结论</p>
+    <p>server 内部做<strong>三级事件归一化</strong>：Provider 原生 SSE 在适配层归一成 provider 无关的 <strong>ModelEvent</strong>；Agent loop 消费 ModelEvent、执行工具，产出面向 UI 的 <strong>AgentEvent</strong>（想了什么 / 说了什么 / 干了什么 / 进行到哪）；前端只认 AgentEvent 这一种协议。/api/chat 全链路 streaming-only，没有非流式路径。</p>
+  </div>
+  <ol class="rk-steps">
+    <li><strong>纯透传方案已被否决</strong>（v1 稿）：它把 DeepSeek 协议绑死在前端——加第二个 Provider 时前端要学 N 种协议；更根本的是，Agent 项目的工具执行发生在 server loop 里，"干了什么"这类事件根本不是 Provider 协议里的东西，透传架构无处安放。</li>
+    <li>这正命中"不接受注定要换掉的权宜实现"原则：归一化的缝现在不在正确位置，等工具执行落地时整个 server 链路都要推倒。反过来，缝留对了，v0.1 的 loop 可以先直通——<strong>架构是长期的，实现是分层生长的</strong>。</li>
+    <li>前端已有资产不浪费：思考折叠卡、正文打字机、工具卡这些<strong>渲染组件</strong>全部保留，退役的只是 DeepSeek 协议类型（types.ts）和解码层——它们的功能被适配层接管后，前端换成更简单的 AgentEvent 解码。</li>
+  </ol>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s2" data-answer="它吃什么、吐什么，固定几层，主链路长什么样？">总览：三层架构</h2>
+  <p>输入是前端组装的消息请求，输出是 AgentEvent 流。三层各自只懂自己的事：适配层是唯一懂 DeepSeek 协议的地方；loop 唯一懂"Agent 在干什么"；UI 唯一懂渲染。每层的知识换了邻居层无感。</p>
+  {{FIGURE:overview}}
+  <div class="rk-tablewrap"><table>
+    <tr><th>层</th><th>懂什么</th><th>不懂什么</th><th>换掉它的代价</th></tr>
+    <tr><td>L1 Provider 适配层（server）</td><td>DeepSeek 的 SSE 事件序列、错误帧形态、usage 语义</td><td>工具怎么执行、UI 长什么样</td><td>换 Provider = 重写一个适配器，其余层零改动</td></tr>
+    <tr><td>L2 Agent Loop（server）</td><td>消费 ModelEvent、执行工具、产出 AgentEvent、多轮循环</td><td>DeepSeek 协议细节、SSE 字节格式</td><td>v0.1 直通，未来加工具执行不动其他层</td></tr>
+    <tr><td>L3 UI 层（web）</td><td>AgentEvent 协议、渲染组件</td><td>Provider 是谁、工具在哪执行</td><td>重做 UI 不动 server</td></tr>
+  </table></div>
+  <p class="rk-note">全局图只画主链路；跨跳的流量控制与取消传播放「关键机制」。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s3" data-answer="拿一份真实输入，程序每一步到底做了什么？">一次完整走查</h2>
+  <p>走查用真实请求：<code>model=deepseek-flash</code>，输入「用一句话说你好」（2026-12-14 真 Key 验证过链路，见 PR #16）。按 v0.1 直通 loop 展开——注意此时还没有工具执行，但事件流经的每一跳已经是最终架构。</p>
+  <ol class="rk-steps">
+    <li><span class="rk-module">web</span>组装消息历史 POST /api/chat（不再带 Key——#9 后 Key 只在 server）。UI 进入"生成中"状态。</li>
+    <li><span class="rk-module">server /api/chat</span>校验请求体，从配置取 Key，调用 loop。loop 选择 DeepSeek 适配器，发起上游请求 <code>stream: true</code>。</li>
+    <li><span class="rk-module">适配层</span>逐帧解析 DeepSeek SSE：<code>message_start</code> → thinking 块的 <code>thinking_delta</code> ×n → text 块的 <code>text_delta</code> ×n → <code>message_delta</code>（stop_reason + 累计 usage）→ <code>message_stop</code>。每帧归一成 ModelEvent 推给 loop。</li>
+    <li><span class="rk-module">loop（v0.1 直通）</span>把 ModelEvent 逐个翻译成 AgentEvent：<code>thinking_delta</code> → <code>{type:'thinking', text}</code>；<code>text_delta</code> → <code>{type:'text', text}</code>；结束补 <code>{type:'usage'}</code> 和 <code>{type:'done'}</code>。<strong>直通只是 v0.1 的诚实状态</strong>——等工具执行进来，loop 在这里插入 tool_started/output/finished，UI 协议一个字不用改。</li>
+    <li><span class="rk-module">web</span>按 AgentEvent 渲染：thinking 进折叠卡、text 打字机、done 落定消息入历史。用户看到的效果与现在完全一致——但喂给 UI 的已经是自家协议。</li>
+  </ol>
+  <div class="rk-callout">
+    <p class="rk-callout-title">走查要点</p>
+    <p>最容易误解的一处：<strong>v0.1 直通 loop 是不是浪费？</strong>不是——它把"翻译"这层语义确立了：AgentEvent 从第一天就是 UI 协议，前端永远不会知道 DeepSeek 长什么样。直通的价值在于缝的位置正确，不在于它做了多少事。</p>
+  </div>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s4" data-answer="最容易误解的两三个机制怎么转，边界在哪？">关键机制</h2>
+  <p>三个机制：两级事件语义（归一化到底归掉什么）、每跳的 pull 泵（流量控制与取消）、终界转移（message_stop 不再直达前端）。</p>
+  <ol class="rk-points">
+    <li class="rk-point"><strong>ModelEvent 是 provider 的最小公倍数</strong>text_delta / thinking_delta / tool_use_request / usage / finish / error——任何 provider 都能映射进来，不多不少。</li>
+    <li class="rk-point"><strong>AgentEvent 是 UI 的最小公倍数</strong>text / thinking / tool_started / tool_output / tool_finished / status / usage / done / error——"想了什么、说了什么、干了什么、进行到哪"。loop 内部行为（计划、重试、子任务）未来也是它。</li>
+    <li class="rk-point"><strong>泵在每跳复用</strong>同一个 pull/cancel 工具函数服务两跳，取消信号全程传播。</li>
+  </ol>
+  {{FIGURE:events}}
+  <div class="rk-callout">
+    <p class="rk-callout-title">归一化归掉了什么</p>
+    <p>归一化不是复制协议。适配层消化掉的 DeepSeek 私有知识：事件名即 type 的约定、signature_delta 的存在、usage 是累计值、无名 error 帧的三形态。这些知识一个字都不许漏进 loop——loop 看到的只有"来了一段思考""来了一段正文""结束了""出错了"。<strong>检验标准很直接：loop 的代码里 grep 不到 deepseek 这个词。</strong></p>
+  </div>
+  {{FIGURE:pump}}
+  <div class="rk-callout">
+    <p class="rk-callout-title">终界转移：done 才是 UI 的"完"</p>
+    <p>v1 稿里 message_stop 直达前端；现在不了。message_stop 只是 provider 层的终界，loop 收到后还有自己的事要做（v0.1：补 usage 事件；未来：可能还要执行最后一轮工具）。UI 的完整终界只有一个：<code>done</code>。done 之前断流一律按不完整处理——这个判断现在完全由自有协议控制，provider 换谁也动摇不了。</p>
+  </div>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s5" data-answer="DeepSeek 协议的哪些事实必须在适配层正确处理？">协议事实：适配层的输入知识</h2>
+  <p>以下全部是适配层（且仅适配层）必须正确消化的 DeepSeek 私有事实。出自官方文档 api-docs.deepseek.com Messages API。</p>
+  <div class="rk-tablewrap"><table>
+    <tr><th>协议事实</th><th>官方原文级语义</th><th>适配层处理</th><th>弄错会怎样</th></tr>
+    <tr><td>终界</td><td>正常流以 message_stop 结束；<strong>不发 data: [DONE]</strong>（OpenAI 残迹）</td><td>message_stop → ModelEvent finish；永不等待 [DONE]</td><td>按 OpenAI 习惯等 [DONE] 永远等不到，流永远"不完整"</td></tr>
+    <tr><td>事件序列</td><td>message_start → 块事件循环 → message_delta → message_stop，穿插 ping 与保活注释</td><td>ping / 保活注释不进入 ModelEvent（纯传输层噪声）</td><td>漏过 ping 会让 loop 多一种无意义事件要处理</td></tr>
+    <tr><td>delta 类型</td><td>text_delta / thinking_delta / signature_delta / input_json_delta</td><td>signature_delta 不进 ModelEvent（签名是回传协议细节）；input_json_delta 拼接完整后才发 tool_use_request（官方要求拼完再 parse）</td><td>边收边 parse 工具 JSON 必炸；签名漏进 loop 是知识泄漏</td></tr>
+    <tr><td>usage</td><td>message_delta 中是<strong>累计值</strong>不是增量</td><td>原样进 ModelEvent usage，文档注明语义</td><td>误当增量累加翻倍计费显示</td></tr>
+    <tr><td>异常三形态</td><td>① 无名 error data 帧（超时）② 流式开始后错误直接断连 ③ 非 200 JSON 错误体</td><td>三种全部归一成 ModelEvent error（带 kind 区分：stream / interrupted / http）</td><td>漏一种，loop 就要懂 provider 的死法——知识泄漏</td></tr>
+    <tr><td>非 200 状态码</td><td>401 鉴权 / 400 参数 / 429 限流 / 5xx 故障，JSON 错误体</td><td>http error 保留 status，UI 按 status 提示</td><td>吞掉 status 把"Key 错了"和"网络断了"混为一谈</td></tr>
+  </table></div>
+  <p class="rk-note">这张表就是未来写第二个适配器（OpenAI）时的对照表——每个 provider 各填一张，loop 一张都不用看。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s6" data-answer="出错、降级、超时的时候，程序怎么做、读者看到什么？">兜底矩阵</h2>
+  <div class="rk-tablewrap"><table>
+    <tr><th>情况</th><th>程序行为</th><th>用户看到什么</th><th>怎么定位</th></tr>
+    <tr><td>用户点停止 / 关页面</td><td>跳 2 cancel → loop 中止 → 跳 1 cancel → DeepSeek 停止计费（三层内传导）</td><td>（主动操作，无异常提示），已生成部分保留</td><td>测试：断言上游 reader 被 cancel</td></tr>
+    <tr><td>上游中途 socket 死亡</td><td>适配层发 interrupted error → loop 透传为 AgentEvent error → 跳 2 流正常结束</td><td>明确的中断提示，不挂死转圈</td><td>测试：假上游滴一滴后断连</td></tr>
+    <tr><td>上游超时（无名 error 帧）</td><td>适配层解析 error 帧 → ModelEvent error(stream)</td><td>上游错误消息原文展示</td><td>帧内 error.message</td></tr>
+    <tr><td>401 / 429 / 5xx（流开始前）</td><td>适配层 → error(http, status)，保留状态码</td><td>按 status 区分提示：Key 无效 / 限流 / 上游故障</td><td>curl 复现</td></tr>
+    <tr><td>DeepSeek 网络不可达</td><td>fetch 抛错 → error(http, 无 status，网络消息)</td><td>"无法连接上游"类提示</td><td>server stderr</td></tr>
+    <tr><td>客户端慢消费（弱网）</td><td>背压沿两跳全程传导，DeepSeek 自然减速</td><td>打字机变慢，无数据丢失</td><td>设计行为，无需定位</td></tr>
+    <tr><td>适配层遇到不认识的事件</td><td>跳过不转发（forward-compatible），但 stderr 记一条</td><td>无影响</td><td>server stderr</td></tr>
+  </table></div>
+  <div class="rk-callout rk-callout--amber">
+    <p class="rk-callout-title">兜底原则</p>
+    <p>两条。① <strong>死活同步</strong>：任何一跳的死亡在 1 个事件循环内传导到链尾，不允许"上游死了 UI 还在转圈"或"用户走了 token 还在烧"。② <strong>错误归一化不漏形态</strong>：无论死法多千奇百怪，到 UI 只有一种 error 事件——但 kind 与 status 必须保留，"出了什么错"和"错在哪层"是定位的全部依据。server 永不重试、永不缓冲重放：流不可重放，重试是前端重新发起一整轮。</p>
+  </div>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s7" data-answer="机器可读的验收证据是什么，出问题第一眼看哪里？">验收与可观测</h2>
+  <div class="rk-tablewrap"><table>
+    <tr><th>观测项</th><th>为什么存在</th><th>没有它会怎样</th></tr>
+    <tr><td>测试：假上游滴 SSE，UI 侧边到边收 AgentEvent</td><td>钉死全链路流式性质</td><td>任一跳退化成的缓冲实现无感知</td></tr>
+    <tr><td>测试：客户端 abort → 上游 reader 被 cancel</td><td>钉死取消级联（两跳全程）</td><td>用户关页照样烧 token</td></tr>
+    <tr><td>测试：上游三种死法 → UI 各收到正确 kind 的 error</td><td>钉死错误归一化矩阵</td><td>某种死法漏成挂死或白屏</td></tr>
+    <tr><td>测试：ping / 保活注释不产生 AgentEvent</td><td>钉死适配层边界</td><td>传输层噪声漏进 UI 协议</td></tr>
+    <tr><td>测试：loop 代码 grep 不到 deepseek</td><td>钉死归一化方向（机械检查）</td><td>知识泄漏慢慢发生，第二个 provider 接入时才爆雷</td></tr>
+    <tr><td>真机冒烟：真 Key 流式问一句，UI 看到打字机 + 完整 done</td><td>证明链路与真上游对得上</td><td>假上游与真上游的微妙差异测不出</td></tr>
+  </table></div>
+  <p class="rk-note">server 不加指标框架（v0.1 单机本地应用）；测试即规格。grep 那条可以做成 lint 脚本，成本一行。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s8" data-answer="分几步落地、明确不做什么？">推进计划与边界</h2>
+  <div class="rk-items">
+    <article class="rk-item">
+      <div class="rk-item-head"><span class="rk-module">#8 重写</span><span class="rk-tag--new">本次</span></div>
+      <h3>适配层 + 直通 loop + AgentEvent 协议骨架</h3>
+      <p>server 侧一次到位：deepseek-adapter（SSE 解析 + 归一化）→ loop（直通翻译）→ /api/chat 出 AgentEvent SSE；pull 泵工具函数服务两跳；错误归一化矩阵 + 取消级联。验收：测试矩阵全绿 + 真机冒烟。比原 #8 大，但仍是 M-L 量级，一次 PR。</p>
+      <p class="rk-item-meta">依赖：#5 已合并的透明透传作废部分——chat.ts 的透传 body 被适配层取代，但 createApp 依赖注入、错误边界、测试基建全部保留</p>
+    </article>
+    <article class="rk-item">
+      <div class="rk-item-head"><span class="rk-module">#9 修订</span><span class="rk-tag--new">后续</span></div>
+      <h3>web 改吃 AgentEvent</h3>
+      <p>web 换协议：新 AgentEvent 解码器（比现在的 SSE 解码简单——事件已被 server 洗过）；渲染组件保留；DeepSeek 协议类型退役。验收：完整聊天体验与现状一致。</p>
+      <p class="rk-item-meta">依赖：#8、#4</p>
+    </article>
+    <article class="rk-item">
+      <div class="rk-item-head"><span class="rk-module">v0.2+</span><span class="rk-tag--new">远期</span></div>
+      <h3>loop 长出工具执行</h3>
+      <p>第一个工具进 loop 时：tool_started/output/finished 事件启用，UI 工具卡点亮——这就是当初把缝留对的回报。第二个 Provider 同理：新适配器 + 一张协议事实表。</p>
+      <p class="rk-item-meta">依赖：v0.1 全部</p>
+    </article>
+  </div>
+  <div class="rk-callout">
+    <p class="rk-callout-title">非目标</p>
+    <p>① 非流式路径——Agent 项目没有非流式场景，stream:false 在 server 边界 400 拒掉；② 断流重连 / resume——流不可重放，重试是重新发起一整轮；③ server 端 token 统计持久化——v0.1 只在事件里透传 usage；④ 多 Provider 适配器——架构支持但 v0.1 只写 DeepSeek 一个，投机抽象不做；⑤ 前端渲染层重写——组件保留，只换数据源。</p>
+  </div>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s9" data-answer="文件落在哪，证据在哪，重构时先看哪份契约？">附录：文件布局与证据</h2>
+  <pre><code>apps/server/src/
+  providers/deepseek.ts   # L1 适配层：DeepSeek SSE → ModelEvent（唯一懂 deepseek 的文件）
+  providers/types.ts      # ModelEvent 类型定义
+  agent/loop.ts           # L2 loop：ModelEvent → AgentEvent（v0.1 直通）
+  agent/events.ts         # AgentEvent 类型定义（UI 协议契约，web 共用候选）
+  stream/pump.ts          # pull/cancel 泵工具函数（两跳复用）
+  chat.ts                 # /api/chat 路由：校验 → 调 loop → SSE 出口
+apps/web/src/services/api/
+  sse.ts / parseEvent.ts / types.ts  # DeepSeek 协议层——#9 退役
+  （新增）agentEvents.ts             # AgentEvent 解码，替代上述三者
+apps/web/src/components/messages/    # 渲染组件全部保留，只换数据源
+packages/shared/src/index.ts         # AgentEvent 类型放这里，web/server 共用</code></pre>
+  <div class="rk-tablewrap"><table>
+    <tr><th>证据</th><th>位置</th><th>证明了什么</th></tr>
+    <tr><td>DeepSeek Messages API 官方文档</td><td>api-docs.deepseek.com/zh-cn/api/create-message</td><td>事件序列、message_stop 终界、不发 [DONE]、无名 error 帧、usage 累计值</td></tr>
+    <tr><td>流式透传实测</td><td>PR #16 评论（2026-12-14）</td><td>泵式转发无缓冲（t=325/623/925ms 边到边收）</td></tr>
+    <tr><td>真 Key 链路冒烟</td><td>PR #16 评论</td><td>链路通、200、错误体透传逐字节一致</td></tr>
+    <tr><td>前端协议实现</td><td>apps/web/src/services/api/client.ts L142-190</td><td>error 帧 / interrupted / 终界判断的既有成熟处理（迁移进适配层的蓝本）</td></tr>
+    <tr><td>v1 稿否决记录</td><td>本会话 2026-12-14</td><td>纯透传不兼容多 Provider 与 Agent loop 定位，被否决的原因</td></tr>
+  </table></div>
+</section>

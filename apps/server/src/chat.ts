@@ -1,6 +1,10 @@
-// chat.ts - POST /api/chat：带 Key 透明转发到 DeepSeek Anthropic 兼容接口
+// chat.ts - POST /api/chat：校验 → loop → AgentEvent SSE 出口
+// streaming-only：server 永远以 stream:true 请求上游（适配层负责），请求体不含 stream 字段
 import type { Context } from 'hono'
-import { isChatRequest, type ApiErrorBody } from '@tiny-agent/shared'
+import { isChatRequest, type AgentEvent, type ApiErrorBody } from '@tiny-agent/shared'
+import { runLoop } from './agent/loop.js'
+import { streamDeepSeek } from './providers/deepseek.js'
+import { encodeSse, pumpEvents } from './stream/pump.js'
 
 export type ChatDeps = {
   /** 每次请求时取 Key（未来用户配置热更新时不用重启） */
@@ -11,12 +15,15 @@ export type ChatDeps = {
   fetchImpl?: typeof fetch
 }
 
-const DEFAULT_UPSTREAM = 'https://api.deepseek.com'
-
 const errorJson = (message: string): ApiErrorBody => ({ error: { message } })
 
+const SSE_HEADERS = {
+  'content-type': 'text/event-stream',
+  'cache-control': 'no-cache',
+}
+
 export const chatProxy =
-  ({ getApiKey, upstreamOrigin = DEFAULT_UPSTREAM, fetchImpl = fetch }: ChatDeps) =>
+  ({ getApiKey, upstreamOrigin, fetchImpl }: ChatDeps) =>
   async (c: Context): Promise<Response> => {
     const apiKey = getApiKey()
     if (!apiKey) {
@@ -33,28 +40,18 @@ export const chatProxy =
       return c.json(errorJson('请求体缺少 model 或 messages 字段'), 400)
     }
 
-    let upstream: Response
-    try {
-      upstream = await fetchImpl(`${upstreamOrigin}/anthropic/v1/messages`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': apiKey,
-        },
-        body: JSON.stringify(body),
-        signal: c.req.raw.signal,
-      })
-    } catch (err) {
-      if (c.req.raw.signal.aborted) {
-        throw err
-      }
-      const message = err instanceof Error ? err.message : String(err)
-      return c.json(errorJson(`上游请求失败：${message}`), 502)
-    }
+    // 客户端断开 → abort 级联：适配层 fetch 中止 + generator 提前退出时 cancel 上游 reader
+    const controller = new AbortController()
+    c.req.raw.signal.addEventListener('abort', () => controller.abort())
 
-    // 状态码和响应体（含上游错误体）原样透传，只保留 content-type
-    return new Response(upstream.body, {
-      status: upstream.status,
-      headers: { 'content-type': upstream.headers.get('content-type') ?? 'application/json' },
+    const modelEvents = streamDeepSeek(body, {
+      apiKey,
+      signal: controller.signal,
+      ...(upstreamOrigin !== undefined ? { upstreamOrigin } : {}),
+      ...(fetchImpl !== undefined ? { fetchImpl } : {}),
     })
+    const agentEvents: AsyncGenerator<AgentEvent, void, void> = runLoop(modelEvents)
+
+    const stream = pumpEvents(agentEvents, encodeSse, () => controller.abort())
+    return new Response(stream, { status: 200, headers: SSE_HEADERS })
   }

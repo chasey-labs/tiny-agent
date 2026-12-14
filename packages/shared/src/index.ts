@@ -8,7 +8,7 @@ export interface HealthStatus {
  * POST /api/chat 的请求体（Anthropic Messages 兼容协议的最低要求）。
  * 其余字段（stream、max_tokens、tools 等）原样透传给上游，不在此声明。
  */
-export interface ChatRequest {
+export type ChatRequest = {
   model: string
   messages: unknown[]
 }
@@ -25,3 +25,25 @@ export const isChatRequest = (value: unknown): value is ChatRequest =>
 export interface ApiErrorBody {
   error: { message: string }
 }
+
+/**
+ * AgentEvent：server → web 的 UI 协议（/api/chat 的 SSE 事件载荷）。
+ * 渲染的是 Agent 的行为流——想了什么、说了什么、花了多少、何时结束、出了什么错。
+ * 未来 loop 执行工具时扩展 tool_started / tool_output / tool_finished，UI 协议不变式：done 是唯一完整终界。
+ */
+export type AgentEvent =
+  /** 正文增量（打字机） */
+  | { type: 'text'; text: string }
+  /** 思考增量（折叠卡） */
+  | { type: 'thinking'; text: string }
+  /** 累计用量，每轮一次，done 之前 */
+  | { type: 'usage'; usage: unknown }
+  /** 唯一完整终界；done 之前流结束一律按不完整处理 */
+  | { type: 'done' }
+  /** 统一错误形态。kind：http=流开始前非 200；stream=上游错误帧；interrupted=流不完整中断；network=上游不可达 */
+  | {
+      type: 'error'
+      kind: 'http' | 'stream' | 'interrupted' | 'network'
+      message: string
+      status?: number
+    }
