@@ -1,0 +1,68 @@
+{
+  "id": "detail",
+  "theme": "paper",
+  "size": [1180, 520],
+  "caption": "关键机制图骨架：一次执行的主路径（进入 → 前置检查 → 分支处理 → 提交结果）与一个失败出口。关键机制一节一图，图只画机制本身，参数与边界留在正文表格。",
+  "nodes": [
+    {
+      "id": "enter",
+      "kind": "card",
+      "x": 40,
+      "y": 140,
+      "w": 190,
+      "h": 110,
+      "num": "01",
+      "title": "进入",
+      "body": "请求落到主流程"
+    },
+    {
+      "id": "precheck",
+      "kind": "diamond",
+      "x": 280,
+      "y": 128,
+      "w": 170,
+      "h": 134,
+      "title": "前置检查",
+      "body": "通过才继续"
+    },
+    {
+      "id": "branch",
+      "kind": "card",
+      "x": 500,
+      "y": 140,
+      "w": 200,
+      "h": 110,
+      "num": "03",
+      "tint": "amber",
+      "title": "分支处理",
+      "body": "按页型 / 类型分流"
+    },
+    {
+      "id": "commit",
+      "kind": "card",
+      "x": 750,
+      "y": 140,
+      "w": 190,
+      "h": 110,
+      "num": "04",
+      "title": "提交结果",
+      "body": "写状态与账本"
+    },
+    {
+      "id": "fail",
+      "kind": "callout",
+      "x": 280,
+      "y": 330,
+      "w": 380,
+      "h": 96,
+      "title": "失败出口",
+      "body": "前置检查不通过时直接返回结构化错误，不进入核心分支，不写半成品。"
+    }
+  ],
+  "edges": [
+    {"from": "enter", "to": "precheck", "from_side": "right", "to_side": "left"},
+    {"from": "precheck", "to": "branch", "from_side": "right", "to_side": "left"},
+    {"from": "branch", "to": "commit", "from_side": "right", "to_side": "left", "tint": "amber"},
+    {"from": "precheck", "to": "fail", "from_side": "bottom", "to_side": "top", "dashed": true, "tint": "red", "label": "不通过"}
+  ]
+}

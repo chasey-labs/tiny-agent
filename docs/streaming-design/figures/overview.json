@@ -1,0 +1,139 @@
+{
+  "id": "overview",
+  "theme": "paper",
+  "size": [
+    1180,
+    620
+  ],
+  "caption": "三层流式架构：每次协议归一化只发生一次、发生在正确的层。Provider 知识只在适配层；Agent 行为只在 loop；UI 只认自有协议 AgentEvent。加 Provider = 新写一个适配器，其余层无感。",
+  "nodes": [
+    {
+      "id": "ui",
+      "kind": "card",
+      "x": 40,
+      "y": 80,
+      "w": 210,
+      "h": 100,
+      "num": "L3",
+      "title": "web 渲染层",
+      "body": "渲染 AgentEvent：想了什么\n说了什么 干了什么"
+    },
+    {
+      "id": "wire",
+      "kind": "card",
+      "x": 40,
+      "y": 250,
+      "w": 210,
+      "h": 96,
+      "num": "L3",
+      "title": "UI 协议（自有）",
+      "body": "/api/chat SSE\n版本化的 AgentEvent 流"
+    },
+    {
+      "id": "loop",
+      "kind": "card",
+      "x": 470,
+      "y": 150,
+      "w": 230,
+      "h": 120,
+      "num": "L2",
+      "tint": "amber",
+      "title": "Agent Loop（server）",
+      "body": "消费 ModelEvent\n执行工具、产出 AgentEvent\nv0.1 先直通，缝已留好"
+    },
+    {
+      "id": "adapter",
+      "kind": "card",
+      "x": 470,
+      "y": 360,
+      "w": 230,
+      "h": 110,
+      "num": "L1",
+      "title": "Provider 适配层",
+      "body": "唯一懂 DeepSeek 协议的地方\nnative SSE → ModelEvent"
+    },
+    {
+      "id": "ds",
+      "kind": "card",
+      "x": 880,
+      "y": 360,
+      "w": 230,
+      "h": 100,
+      "num": "P1",
+      "title": "DeepSeek",
+      "body": "Anthropic 兼容 SSE"
+    },
+    {
+      "id": "openai",
+      "kind": "card",
+      "x": 880,
+      "y": 500,
+      "w": 230,
+      "h": 80,
+      "num": "P2",
+      "tint": "neutral",
+      "title": "未来：OpenAI 等",
+      "body": "各自协议，各自适配器"
+    },
+    {
+      "id": "note",
+      "kind": "callout",
+      "x": 880,
+      "y": 80,
+      "w": 240,
+      "h": 150,
+      "title": "为什么不纯透传",
+      "body": "透传 = 前端绑定 DeepSeek 协议，\n加 Provider 就要前端学 N 种协议；\n且 Agent 的工具执行在 server loop，\n行为事件根本不是 Provider 协议里的东西。"
+    }
+  ],
+  "edges": [
+    {
+      "from": "ds",
+      "to": "adapter",
+      "from_side": "left",
+      "to_side": "right",
+      "label": "native SSE",
+      "tint": "muted"
+    },
+    {
+      "from": "openai",
+      "to": "adapter",
+      "from_side": "left",
+      "to_side": "right",
+      "dashed": true,
+      "tint": "muted"
+    },
+    {
+      "from": "adapter",
+      "to": "loop",
+      "from_side": "top",
+      "to_side": "bottom",
+      "label": "ModelEvent",
+      "tint": "amber"
+    },
+    {
+      "from": "loop",
+      "to": "wire",
+      "from_side": "left",
+      "to_side": "right",
+      "label": "AgentEvent",
+      "tint": "amber"
+    },
+    {
+      "from": "wire",
+      "to": "ui",
+      "from_side": "top",
+      "to_side": "bottom",
+      "label": "渲染"
+    },
+    {
+      "from": "loop",
+      "to": "note",
+      "from_side": "right",
+      "to_side": "bottom",
+      "dashed": true,
+      "arrow": false,
+      "tint": "muted"
+    }
+  ]
+}

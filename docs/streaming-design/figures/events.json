@@ -1,0 +1,181 @@
+{
+  "id": "events",
+  "theme": "paper",
+  "size": [
+    1180,
+    660
+  ],
+  "caption": "两级事件语义：左列 DeepSeek 原生事件（适配层的输入知识），中列归一化后的 AgentEvent（UI 协议，v0.1 子集），右列用户看到的东西。message_stop 不再直接面向前端——done 才是 UI 的终界。",
+  "nodes": [
+    {
+      "id": "d1",
+      "kind": "card",
+      "x": 30,
+      "y": 50,
+      "w": 220,
+      "h": 90,
+      "title": "message_start\ncontent_block 循环",
+      "body": "thinking/text/tool 块\n各自 delta 追加"
+    },
+    {
+      "id": "d2",
+      "kind": "card",
+      "x": 30,
+      "y": 180,
+      "w": 220,
+      "h": 80,
+      "title": "message_delta",
+      "body": "stop_reason + 累计 usage"
+    },
+    {
+      "id": "d3",
+      "kind": "card",
+      "x": 30,
+      "y": 300,
+      "w": 220,
+      "h": 80,
+      "tint": "neutral",
+      "title": "message_stop",
+      "body": "provider 层终界\n（不再直达前端）"
+    },
+    {
+      "id": "d4",
+      "kind": "card",
+      "x": 30,
+      "y": 430,
+      "w": 220,
+      "h": 110,
+      "title": "异常三形态",
+      "body": "无名 error 帧 / 直接断连\n非 200 → 适配层归一成\nAgentEvent error"
+    },
+    {
+      "id": "a1",
+      "kind": "card",
+      "x": 470,
+      "y": 40,
+      "w": 240,
+      "h": 80,
+      "num": "A",
+      "tint": "amber",
+      "title": "text / thinking",
+      "body": "说了什么、想了什么\n增量追加"
+    },
+    {
+      "id": "a2",
+      "kind": "card",
+      "x": 470,
+      "y": 150,
+      "w": 240,
+      "h": 100,
+      "num": "A",
+      "tint": "amber",
+      "title": "tool_started / output / finished",
+      "body": "干了什么——loop 执行工具\n时产生，provider 协议里没有"
+    },
+    {
+      "id": "a3",
+      "kind": "card",
+      "x": 470,
+      "y": 280,
+      "w": 240,
+      "h": 70,
+      "num": "A",
+      "title": "status / usage",
+      "body": "进行到哪步、花了多少"
+    },
+    {
+      "id": "a4",
+      "kind": "card",
+      "x": 470,
+      "y": 380,
+      "w": 240,
+      "h": 70,
+      "num": "A",
+      "tint": "amber",
+      "title": "done",
+      "body": "UI 的唯一完整终界"
+    },
+    {
+      "id": "a5",
+      "kind": "card",
+      "x": 470,
+      "y": 480,
+      "w": 240,
+      "h": 70,
+      "num": "A",
+      "title": "error",
+      "body": "统一错误形态（含出处层）"
+    },
+    {
+      "id": "u1",
+      "kind": "card",
+      "x": 900,
+      "y": 40,
+      "w": 240,
+      "h": 100,
+      "title": "思考折叠卡 + 正文打字机",
+      "body": "现有渲染组件保留\n数据源换成 AgentEvent"
+    },
+    {
+      "id": "u2",
+      "kind": "card",
+      "x": 900,
+      "y": 180,
+      "w": 240,
+      "h": 100,
+      "title": "工具行为卡",
+      "body": "调用了什么、参数、结果、耗时\n——Agent 项目的核心 UI"
+    },
+    {
+      "id": "u3",
+      "kind": "card",
+      "x": 900,
+      "y": 420,
+      "w": 240,
+      "h": 100,
+      "title": "中断 / 错误提示",
+      "body": "done 前断流 = 不完整\nerror 事件 = 明确失败展示"
+    }
+  ],
+  "edges": [
+    {
+      "from": "d1",
+      "to": "a1",
+      "tint": "amber"
+    },
+    {
+      "from": "d2",
+      "to": "a3",
+      "tint": "muted"
+    },
+    {
+      "from": "d3",
+      "to": "a4",
+      "tint": "amber",
+      "label": "loop 收尾"
+    },
+    {
+      "from": "d4",
+      "to": "a5"
+    },
+    {
+      "from": "a1",
+      "to": "u1",
+      "dashed": true,
+      "tint": "muted"
+    },
+    {
+      "from": "a2",
+      "to": "u2",
+      "dashed": true,
+      "tint": "muted"
+    },
+    {
+      "from": "a4",
+      "to": "u3",
+      "dashed": true,
+      "arrow": false,
+      "tint": "muted"
+    }
+  ]
+}
