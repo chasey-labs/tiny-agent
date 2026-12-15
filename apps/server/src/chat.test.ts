@@ -1,5 +1,9 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
+import { runLoop } from '@tiny-agent/agent-core/agent/loop'
+import { streamDeepSeek } from '@tiny-agent/agent-core/providers/deepseek'
 import { createApp } from './app.js'
 
 const VALID_BODY = {
@@ -185,6 +189,64 @@ describe('POST /api/chat 流式架构', () => {
     expect(cancelSpy).toHaveBeenCalled()
   })
 
+  it('直调核心与经 /api/chat 消费：AgentEvent 内容与顺序一致，直调不需要端口和真 Key', async () => {
+    // 直调核心：同一个假上游、假 Key，不经过任何 HTTP 层
+    const direct: AgentEvent[] = []
+    const gen = runLoop(
+      streamDeepSeek(VALID_BODY, {
+        apiKey: 'sk-fake',
+        fetchImpl: mockFetchWith(sseResponse(SSE_OK)),
+      })
+    )
+    for await (const event of gen) {direct.push(event)}
+
+    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(SSE_OK)) })
+    const viaHttp = await readEvents(await postChat(app))
+
+    expect(direct.length).toBeGreaterThan(0)
+    expect(viaHttp).toEqual(direct)
+  })
+
+  it('暂停假上游最后一帧：放行前消费者已收到首段文字，全程只发一次 done', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const encode = (s: string) => new TextEncoder().encode(s)
+    const upstreamBody = new ReadableStream<Uint8Array>({
+      async start(c) {
+        c.enqueue(encode(SSE_OK.slice(0, -1).join(''))) // 最后一帧 message_stop 扣住
+        await gate
+        c.enqueue(encode(SSE_OK[SSE_OK.length - 1] as string))
+        c.close()
+      },
+    })
+    const app = createApp({
+      getApiKey: () => 'sk-test',
+      fetchImpl: mockFetchWith(new Response(upstreamBody, { status: 200 })),
+    })
+
+    const res = await postChat(app)
+    if (!res.body) {throw new Error('响应没有 body')}
+    const reader = res.body.getReader()
+
+    // 最后一帧还没放行，消费者已经读到首段文字
+    const first = await reader.read()
+    expect(first.done).toBe(false)
+    const firstText = new TextDecoder().decode(first.value)
+    expect(firstText).toContain('"type":"thinking"')
+
+    release()
+    let rest = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {break}
+      rest += new TextDecoder().decode(value)
+    }
+    expect((rest.match(/event: done/g) ?? []).length).toBe(1)
+    expect(rest.indexOf('event: usage')).toBeLessThan(rest.indexOf('event: done'))
+  })
+
   it('请求体校验：缺 model/messages 400，非 JSON 400，未配置 Key 503', async () => {
     const upstream = mockFetchWith(sseResponse(SSE_OK))
     const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: upstream })
@@ -199,15 +261,30 @@ describe('POST /api/chat 流式架构', () => {
   })
 })
 
-describe('归一化方向机械检验', () => {
-  it('agent/ 目录代码不出现 provider 名', async () => {
-    const { readFileSync, readdirSync } = await import('node:fs')
-    const { join } = await import('node:path')
-    const dir = join(import.meta.dirname, 'agent')
-    for (const file of readdirSync(dir)) {
-      if (!file.endsWith('.ts') || file.endsWith('.test.ts')) {continue}
+describe('库壳分离机械检验', () => {
+  // import.meta.dirname = apps/server/src，向上三级到仓库根
+  const coreSrc = join(import.meta.dirname, '../../../packages/agent-core/src')
+  const tsFiles = (dir: string): string[] =>
+    readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter(
+      (f) => f.endsWith('.ts') && !f.endsWith('.test.ts')
+    )
+
+  it('core 的 agent/ 目录不出现 provider 名', () => {
+    const dir = join(coreSrc, 'agent')
+    const files = tsFiles(dir)
+    expect(files.length).toBeGreaterThan(0)
+    for (const file of files) {
       const src = readFileSync(join(dir, file), 'utf8').toLowerCase()
       expect(src).not.toContain('deepseek')
+    }
+  })
+
+  it('core 全部源码不出现 Hono（核心不依赖 server 壳）', () => {
+    const files = tsFiles(coreSrc)
+    expect(files.length).toBeGreaterThan(0)
+    for (const file of files) {
+      const src = readFileSync(join(coreSrc, file), 'utf8').toLowerCase()
+      expect(src).not.toContain('hono')
     }
   })
 })
