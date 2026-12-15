@@ -1,0 +1,22 @@
+{
+  "name": "@tiny-agent/agent-core",
+  "version": "0.0.0",
+  "description": "Agent 核心库：provider 适配、loop、（后续）工具与会话。不依赖 Hono/浏览器，server 与 CLI 共用",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./agent/loop": "./src/agent/loop.ts",
+    "./providers/deepseek": "./src/providers/deepseek.ts",
+    "./providers/types": "./src/providers/types.ts"
+  },
+  "scripts": {
+    "type": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@tiny-agent/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "~22.20.8",
+    "typescript": "7.0.2"
+  }
+}

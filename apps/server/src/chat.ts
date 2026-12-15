@@ -2,8 +2,8 @@
 // streaming-only：server 永远以 stream:true 请求上游（适配层负责），请求体不含 stream 字段
 import type { Context } from 'hono'
 import { isChatRequest, type AgentEvent, type ApiErrorBody } from '@tiny-agent/shared'
-import { runLoop } from './agent/loop.js'
-import { streamDeepSeek } from './providers/deepseek.js'
+import { runLoop } from '@tiny-agent/agent-core/agent/loop'
+import { streamDeepSeek } from '@tiny-agent/agent-core/providers/deepseek'
 import { encodeSse, pumpEvents } from './stream/pump.js'
 
 export type ChatDeps = {

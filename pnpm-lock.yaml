@@ -23,6 +23,9 @@ importers:
       '@hono/node-server':
         specifier: ^1.19.9
         version: 1.19.19(hono@4.13.19)
+      '@tiny-agent/agent-core':
+        specifier: workspace:*
+        version: link:../../packages/agent-core
       '@tiny-agent/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -133,6 +136,19 @@ importers:
       oxlint:
         specifier: 1.63.0
         version: 1.63.0
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
+  packages/agent-core:
+    dependencies:
+      '@tiny-agent/shared':
+        specifier: workspace:*
+        version: link:../shared
+    devDependencies:
+      '@types/node':
+        specifier: ~22.20.8
+        version: 22.20.8
       typescript:
         specifier: 7.0.2
         version: 7.0.2
