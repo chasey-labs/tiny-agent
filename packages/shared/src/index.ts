@@ -40,10 +40,10 @@ export type AgentEvent =
   | { type: 'usage'; usage: unknown }
   /** 唯一完整终界；done 之前流结束一律按不完整处理 */
   | { type: 'done' }
-  /** 统一错误形态。kind：http=流开始前非 200；stream=上游错误帧；interrupted=流不完整中断；network=上游不可达 */
+  /** 统一错误形态。kind：http=流开始前非 200；stream=上游错误帧；interrupted=流不完整中断；network=上游不可达；invalid=回复内容不可用（截断/拒答/协议矛盾等） */
   | {
       type: 'error'
-      kind: 'http' | 'stream' | 'interrupted' | 'network'
+      kind: 'http' | 'stream' | 'interrupted' | 'network' | 'invalid'
       message: string
       status?: number
     }

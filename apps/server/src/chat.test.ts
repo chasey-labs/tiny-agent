@@ -37,10 +37,14 @@ const SSE_OK = [
   'event: message_start\ndata: {"type":"message_start"}\n\n',
   ':keep-alive\n\n',
   'event: ping\ndata: {"type":"ping"}\n\n',
+  'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}\n\n',
   'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"嗯"}}\n\n',
-  'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"你好"}}\n\n',
   'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}\n\n',
-  'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":10}}\n\n',
+  'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+  'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+  'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"你好"}}\n\n',
+  'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+  'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":5,"output_tokens":10}}\n\n',
   'event: message_stop\ndata: {"type":"message_stop"}\n\n',
 ]
 
@@ -59,7 +63,7 @@ describe('POST /api/chat 流式架构', () => {
     expect(events).toEqual([
       { type: 'thinking', text: '嗯' },
       { type: 'text', text: '你好' },
-      { type: 'usage', usage: { output_tokens: 10 } },
+      { type: 'usage', usage: { input_tokens: 5, output_tokens: 10 } },
       { type: 'done' },
     ])
   })
@@ -93,6 +97,7 @@ describe('POST /api/chat 流式架构', () => {
 
   it('上游无名 error 帧（超时形态）：归一成 error(kind=stream)', async () => {
     const frames = [
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"半"}}\n\n',
       'data: {"error":{"message":"upstream timeout"}}\n\n',
     ]
@@ -108,6 +113,7 @@ describe('POST /api/chat 流式架构', () => {
 
   it('上游中途断连（无 message_stop）：归一成 error(kind=interrupted)', async () => {
     const frames = [
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"半句"}}\n\n',
     ]
     const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(frames)) })
@@ -141,7 +147,8 @@ describe('POST /api/chat 流式架构', () => {
         streamCtrl = c
         c.enqueue(
           new TextEncoder().encode(
-            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"滴"}}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' +
+              'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"滴"}}\n\n'
           )
         )
       },
