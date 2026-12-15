@@ -1,0 +1,40 @@
+{
+  "id": "lifecycle",
+  "theme": "paper",
+  "size": [664, 548],
+  "caption": "跟随一个会话看：右侧小循环是同一次 Run 的下一步，左侧大循环回到等待。关掉网页不改变图中的执行路径。",
+  "nodes": [
+    {"id": "step", "kind": "group", "x": 208, "y": 204, "w": 440, "h": 234, "title": "一步（Step）"},
+    {"id": "boot", "kind": "card", "x": 16, "y": 16, "w": 148, "h": 70, "title": "启动 Web 服务", "body": "读配置，准备工具"},
+    {"id": "idle", "kind": "card", "x": 236, "y": 16, "w": 176, "h": 70, "tint": "blue", "title": "等待提问", "body": "会话还在，没有任务执行"},
+    {"id": "exit", "kind": "card", "x": 478, "y": 16, "w": 170, "h": 70, "title": "进程退出", "body": "会话日志仍在磁盘上"},
+    {"id": "begin", "kind": "card", "x": 236, "y": 118, "w": 176, "h": 70, "tint": "blue", "title": "启动本轮 Run", "body": "锁定会话，保存新问题"},
+    {"id": "history", "kind": "card", "x": 478, "y": 118, "w": 170, "h": 70, "title": "重启后打开会话", "body": "恢复历史，不重跑工具"},
+    {"id": "model", "kind": "card", "x": 236, "y": 238, "w": 176, "h": 70, "title": "请求模型", "body": "组装上下文，接收回复"},
+    {"id": "next", "kind": "diamond", "x": 232, "y": 328, "w": 184, "h": 100, "tint": "amber", "title": "检查模型回复", "body": "内容和结束原因"},
+    {"id": "tool", "kind": "card", "x": 462, "y": 343, "w": 168, "h": 70, "tint": "amber", "title": "需要工具", "body": "先校验并记录，再执行"},
+    {"id": "result", "kind": "card", "x": 462, "y": 238, "w": 168, "h": 70, "tint": "amber", "title": "保存工具结果", "body": "成功或失败都交给模型"},
+    {"id": "cancel", "kind": "card", "x": 64, "y": 238, "w": 126, "h": 70, "title": "明确停止", "body": "只取消指定轮次"},
+    {"id": "stopped", "kind": "card", "x": 64, "y": 343, "w": 126, "h": 70, "tint": "red", "title": "中断或失败", "body": "不再发起新调用"},
+    {"id": "answer", "kind": "card", "x": 236, "y": 460, "w": 176, "h": 70, "title": "答案完整", "body": "不再请求模型或工具"},
+    {"id": "end", "kind": "card", "x": 64, "y": 460, "w": 126, "h": 70, "tint": "blue", "title": "结束 Run", "body": "记下结果，解锁"}
+  ],
+  "edges": [
+    {"from": "boot", "to": "idle", "tint": "blue"},
+    {"from": "idle", "to": "exit", "label": "关闭服务", "tint": "muted"},
+    {"from": "idle", "to": "begin", "tint": "blue"},
+    {"from": "exit", "to": "history", "dashed": true, "tint": "muted"},
+    {"from": "history", "to": "idle", "from_side": "left", "to_side": "right", "dashed": true, "tint": "muted"},
+    {"from": "begin", "to": "model", "tint": "blue"},
+    {"from": "model", "to": "next"},
+    {"from": "next", "to": "tool", "tint": "amber"},
+    {"from": "tool", "to": "result", "tint": "amber"},
+    {"from": "result", "to": "model", "tint": "amber"},
+    {"from": "next", "to": "answer", "tint": "blue"},
+    {"from": "cancel", "to": "stopped", "tint": "red", "dashed": true},
+    {"from": "next", "to": "stopped", "tint": "red", "dashed": true},
+    {"from": "stopped", "to": "end", "tint": "red", "dashed": true},
+    {"from": "answer", "to": "end", "tint": "blue"},
+    {"from": "end", "to": "idle", "from_side": "left", "to_side": "left", "curve": -0.46, "tint": "blue"}
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "cancel",
+  "theme": "paper",
+  "size": [632, 418],
+  "caption": "上排只断开一个页面的订阅。下排才是停止任务：按当前阶段中止工作，保留已知结果。",
+  "nodes": [
+    {"id": "leave", "kind": "card", "x": 16, "y": 14, "w": 158, "h": 74, "tint": "blue", "title": "浏览器断开", "body": "刷新、关页或断网"},
+    {"id": "detach", "kind": "card", "x": 225, "y": 14, "w": 182, "h": 74, "tint": "blue", "title": "移除该订阅", "body": "不触发本轮取消信号"},
+    {"id": "continue", "kind": "card", "x": 458, "y": 14, "w": 158, "h": 74, "tint": "blue", "title": "Run 继续执行", "body": "无人查看也照常保存"},
+    {"id": "signal", "kind": "card", "x": 16, "y": 228, "w": 158, "h": 74, "tint": "red", "title": "明确停止", "body": "点停止或按 Ctrl+C"},
+    {"id": "model", "kind": "card", "x": 225, "y": 126, "w": 182, "h": 74, "title": "正在等模型回复", "body": "中止请求，关闭读取流"},
+    {"id": "tool", "kind": "card", "x": 225, "y": 228, "w": 182, "h": 74, "title": "正在抓取网页", "body": "中止抓取，跳过剩余调用"},
+    {"id": "between", "kind": "card", "x": 225, "y": 330, "w": 182, "h": 74, "title": "准备发起下一步", "body": "保留已有结果，不再请求"},
+    {"id": "settle", "kind": "card", "x": 458, "y": 228, "w": 158, "h": 74, "tint": "red", "title": "记录中断", "body": "保存后释放会话写锁"}
+  ],
+  "edges": [
+    {"from": "leave", "to": "detach", "tint": "blue"},
+    {"from": "detach", "to": "continue", "tint": "blue"},
+    {"from": "signal", "to": "model", "from_side": "top", "to_side": "left", "curve": -0.24, "tint": "red"},
+    {"from": "signal", "to": "tool", "tint": "red"},
+    {"from": "signal", "to": "between", "from_side": "bottom", "to_side": "left", "curve": 0.24, "tint": "red"},
+    {"from": "model", "to": "settle", "from_side": "right", "to_side": "top", "curve": -0.24, "tint": "red"},
+    {"from": "tool", "to": "settle", "tint": "red"},
+    {"from": "between", "to": "settle", "from_side": "right", "to_side": "bottom", "curve": 0.24, "tint": "red"}
+  ]
+}

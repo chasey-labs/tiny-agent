@@ -1,0 +1,22 @@
+{
+  "id": "recovery",
+  "theme": "paper",
+  "size": [640, 300],
+  "caption": "上排是调用 C1 的写盘顺序。找到 C1 最后一条完整记录，向下看重启时如何处理。",
+  "nodes": [
+    {"id": "log", "kind": "group", "x": 12, "y": 12, "w": 616, "h": 134, "title": "调用 C1 的日志"},
+    {"id": "request", "kind": "card", "x": 30, "y": 50, "w": 166, "h": 76, "title": "模型提出调用", "body": "tool_use · C1"},
+    {"id": "start", "kind": "card", "x": 237, "y": 50, "w": 166, "h": 76, "tint": "amber", "title": "写入开始记录", "body": "tool/start · C1"},
+    {"id": "result", "kind": "card", "x": 444, "y": 50, "w": 166, "h": 76, "title": "写入抓取结果", "body": "tool/result · C1"},
+    {"id": "idle", "kind": "card", "x": 30, "y": 204, "w": 166, "h": 76, "title": "未开始", "body": "补记 not_started"},
+    {"id": "unknown", "kind": "card", "x": 237, "y": 204, "w": 166, "h": 76, "tint": "red", "title": "结果未知", "body": "补记 unknown，不重试"},
+    {"id": "known", "kind": "card", "x": 444, "y": 204, "w": 166, "h": 76, "tint": "blue", "title": "结果已保存", "body": "沿用原记录，不再抓取"}
+  ],
+  "edges": [
+    {"from": "request", "to": "start"},
+    {"from": "start", "to": "result"},
+    {"from": "request", "to": "idle", "dashed": true, "tint": "muted"},
+    {"from": "start", "to": "unknown", "dashed": true, "tint": "red"},
+    {"from": "result", "to": "known", "dashed": true, "tint": "blue"}
+  ]
+}

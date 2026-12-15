@@ -1,0 +1,192 @@
+<!--reportkit
+{
+  "title": "tiny-agent：最小 Agent 的执行、取消与恢复",
+  "kicker": "架构设计 · 进程与职责",
+  "subtitle": "关掉网页，已接收的任务继续执行。点「停止」，只取消指定的一轮。进程重启后，恢复会话，不重跑工具。",
+  "meta": ["v1 设计评审稿", "单机 · 个人使用", "2026-12-15"],
+  "lang": "zh-CN",
+  "theme": "auto"
+}
+-->
+
+<section class="rk-sheet">
+  <h2 id="s1" data-answer="开三个会话，需要启动三个 Agent 进程吗？">进程与职责</h2>
+  <div class="rk-verdict">
+    <p><strong>一个 Web 服务就够了。</strong>会话 A 在抓网页，B 在等模型，C 只留有历史。此时一个 Node.js 进程里有两项异步任务。空闲的会话不需要常驻的 Agent 实例。</p>
+  </div>
+  {{FIGURE:overview}}
+  <p><strong>核心负责执行。</strong>一次提问调用一次 <code>runTurn()</code>。核心从会话日志组装上下文，请求模型，按需执行工具，保存结果并产出运行事件（<code>AgentEvent</code>）。它不依赖 Hono 或浏览器。</p>
+  <p><strong>入口负责把任务跑完。</strong>Web 服务持续读取核心事件，通过服务端事件流（SSE）推送给正在查看的页面。命令行直接读取同样的事件，输出答案后退出。两者不需要额外的后台守护进程。</p>
+  <p class="rk-note">这是目标设计。PR #17 提供了单次模型请求的流式输出，多步执行和独立于浏览器的任务管理尚待实现。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="lifecycle" data-answer="一次提问、一次执行和一次模型请求是什么关系？">Agent 的生命周期</h2>
+  {{FIGURE:lifecycle}}
+  <p><strong>会话（Session）保存多轮对话。</strong>用户每问一次，就在会话里留下一轮（Turn）。执行这一轮的过程叫 <strong>Agent Run</strong>，用会话号和轮次号就能找到它，不另设运行号。</p>
+  <p><strong>一次 Run 可以有多步。</strong>每一步（Step）都重新组装上下文，请求一次模型，再执行它要求的工具。直接回答只需一步，先抓网页再回答需要两步。</p>
+  <p><strong>Run 结束，会话保留。</strong>核心写入结束记录、释放写锁，入口清理本轮的取消信号和订阅。进程突然退出时，下次打开会话只修复记录，等待新问题。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s2" data-answer="用户只问了一次，为什么要请求模型两次？">一次网页抓取</h2>
+  <div class="rk-callout">
+    <p class="rk-callout-title">用户提问</p>
+    <p>帮我看看 example.com 讲了什么？</p>
+  </div>
+  <p>这次提问记为会话 S1、轮次 T1，只启动一次 Run。第一次请求让模型决定是否抓取，第二次请求把网页内容交给模型。即使用户在抓取时关掉页面，第二步也照常执行。</p>
+  <div class="rk-tablewrap"><table>
+    <thead><tr><th>模型事件 ModelEvent 与工具返回</th><th>会话记录 SessionEvent</th><th>运行事件 AgentEvent</th></tr></thead>
+    <tbody>
+      <tr><td>第 1 步：向模型提问</td><td>请求前写 <code>turn/start</code> 存问题，写 <code>step/start</code> 存请求设置。</td><td>浏览器先显示用户问题，等待回复。</td></tr>
+      <tr><td><code>tool_use_request</code> 要求抓取网页，随后 <code>finish(tool_use)</code></td><td>校验后用 <code>assistant/message</code> 保存含调用号 C1 的完整回复。</td><td>此时还没抓取网页。</td></tr>
+      <tr><td>核心调用只读工具 <code>web_fetch</code></td><td>先写 <code>tool/start(C1)</code>，确认落盘后才发请求。</td><td><code>tool_started</code>：正在读取 example.com。</td></tr>
+      <tr><td>工具返回网页 <strong>Example Domain</strong></td><td><code>tool/result(C1)</code> 存标题和交给模型的 Markdown 正文。</td><td><code>tool_output</code> 显示摘要，<code>tool_finished</code> 标记抓取完成。</td></tr>
+      <tr><td>第 2 步：模型读到 C1 的结果，逐段返回 <code>text_delta</code></td><td>请求前写 <code>step/start</code>，生成中的文字不逐字写盘。</td><td><code>text</code>：这个域名供文档举例使用，无需申请许可。</td></tr>
+      <tr><td><code>finish(end_turn)</code>：回答结束</td><td>完整答案与状态一起写入 <code>turn/end(completed)</code>。</td><td>先发用量 <code>usage</code>，再发一次 <code>done</code>。</td></tr>
+    </tbody>
+  </table></div>
+  <p><strong>C1 是什么？</strong>核心用模型给出的 <code>tool_use.id</code> 作为本步的调用号（<code>callId</code>）。开始记录、结果和工具事件沿用同一个号，刷新后仍能对应到同一张卡片。</p>
+  <p><strong>第二次请求带什么？</strong>原问题和含工具调用的完整助手回复（保留已有的思考块及签名）。核心紧接着加一条用户角色消息，其中的 <code>tool_result</code> 用 <code>tool_use_id = C1</code> 对应原调用。</p>
+  <p><strong>改了设置，还能还原这次请求吗？</strong>能。每次请求前，<code>step/start</code> 保存历史截止序号、模型、系统提示、动态上下文、工具定义和生效选项。核心按快照还原输入，不保存鉴权头，也不要求网络字节一致。</p>
+  <p class="rk-note">用量按输入、输出 token 分别统计。每步只保存最后的累计值，跨步相加；某步未上报时标为不完整，不当作零。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s3" data-answer="工具参数已经收齐，现在就能抓取网页吗？">执行工具的条件</h2>
+  {{FIGURE:turnflow}}
+  <ol class="rk-steps">
+    <li><strong>先等回复结束。</strong>适配器按块拼接 <code>input_json_delta</code>，块结束后再解析。参数齐了也不能执行。收到 <code>message_stop</code> 后，才把结束原因 <code>stop_reason</code> 随 <code>finish</code> 交给核心。</li>
+    <li><strong>整批校验。</strong>结束原因为 <code>tool_use</code> 时，至少要有一个调用，编号不能重复。首版只启用 <code>web_fetch</code>。网址须为 HTTP 或 HTTPS，有主机名、不含账号密码，最长 8192 个字符（DeepSeek 抓取接口限制）。</li>
+    <li><strong>逐个执行。</strong>整批通过校验且还有下一步，才保存这条助手回复。按原顺序调用工具，每个编号对应一个结果，合在一条消息中回传。</li>
+    <li><strong>区分两种结束。</strong><code>finish</code> 只结束一次模型请求。只有 <code>end_turn</code>、答案完整且没有工具调用时，才保存答案并发 <code>done</code>，结束整轮。</li>
+  </ol>
+  <p class="rk-note">每轮最多请求模型 <strong>10 次</strong>（<code>max_steps</code>，取 #18 的示例值，含首次）。第 10 次可以回答。若仍要求工具，已没有下一步能用结果：不执行这批调用，记录失败并发 <code>error(kind=step_limit)</code>。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s4" data-answer="抓取时关掉网页，和点「停止」有什么不同？">断开订阅与停止任务</h2>
+  {{FIGURE:cancel}}
+  <p><strong>关页只停止接收进度。</strong>服务端主动推进 Run，不等浏览器读取下一条事件。每个页面有独立、有限的发送缓冲区。连接断开或缓冲区满时，只移除该订阅。即使最后一个页面离开，任务也照常执行和保存。</p>
+  <p><strong>点「停止」要单独发请求。</strong>服务端核对会话号和轮次号后，才触发该 Run 的取消信号（<code>AbortSignal</code>）。命令行按 Ctrl+C 只取消自己的 Run。浏览器连接的断开信号不能传给模型或工具。</p>
+  <p>核心中止当前操作，在每次新调用前检查取消，包括写完开始记录后和两次抓取之间。已发出的请求无法撤回。等操作退出后，核心保存已知结果，补齐缺项，再写 <code>turn/end(interrupted)</code>。收尾不使用已取消的信号。</p>
+  <div class="rk-callout">
+    <p class="rk-callout-title">停止与完成同时发生</p>
+    <p>一轮只有一条结束记录。写入前最后检查一次取消，开始写入后不再改判。「正在停止」只表示取消请求已受理，最终状态以保存的记录为准。</p>
+  </div>
+  <p class="rk-note">桌面端要区分关窗口和退出应用。若应用独占执行进程，退出时可以请求停止并等待收尾；若只是连接共享服务，退出不应终止其他任务。具体策略由桌面端决定。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s5" data-answer="网页可能已经取回，但日志里没有结果。重启要再抓一次吗？">重启后如何恢复</h2>
+  {{FIGURE:recovery}}
+  <p><strong>不重抓。</strong>写完 <code>tool/start</code> 还没发请求就退出，和网页已返回、结果还没保存就退出，留下的记录完全相同。开始记录只证明工具可能执行过。</p>
+  <ol class="rk-steps">
+    <li><strong>检查最后一轮。</strong>重新打开会话时先取得独占写锁，验证日志。最后一轮已有 <code>turn/end</code> 就直接读结果。仍在运行的轮次不做恢复。</li>
+    <li><strong>只补缺项。</strong>逐个核对已保存的调用。缺 <code>tool/result</code> 时，无开始记录补 <code>not_started</code>，有开始记录补 <code>unknown</code>。向模型回传时都标为错误，不当作网页内容。</li>
+    <li><strong>记录中断。</strong>追加 <code>turn/end(interrupted)</code>。恢复途中再次退出，下次只补仍缺的记录。等用户发来新问题，才开始新一轮。</li>
+  </ol>
+  <div class="rk-callout rk-callout--amber">
+    <p class="rk-callout-title">用户看到：C1 抓取结果未知，未自动重试</p>
+    <p>调用号能配对，不能阻止外部操作重复生效。只读或重复执行效果相同的操作，用户可以要求重试，例如重新抓取网页。若工具可能已修改文件，先核对文件内容；无法确认时停下，请用户决定。</p>
+  </div>
+  <h3>什么算已经保存？</h3>
+  <p><code>sessions/&lt;id&gt;.jsonl</code> 每行追加一个 JSON 对象，含格式版本、连续序号 <code>seq</code> 和轮次号。步骤和工具另带 <code>stepId</code>、<code>callId</code>。</p>
+  <p><strong>写完一行并同步到磁盘（<code>fsync</code>）才算保存。</strong>开始记录保存后才能调用工具，结果保存后才能发 <code>tool_finished</code> 或请求下一步。索引可从日志重建；若缓存到文件，先同步临时文件再原子替换。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s6" data-answer="重新打开页面，怎样接着看而不重新执行？">会话接口与并发规则</h2>
+  {{FIGURE:session}}
+  <h3>提交、查看和停止分开</h3>
+  <p>Web 与命令行只交会话号 <code>sessionId</code>、轮次号 <code>turnId</code>、本次输入 <code>input</code> 和选项 <code>options</code>。浏览器不上传历史、工具定义或密钥。核心锁定会话、查重并保存 <code>turn/start</code> 后，任务才算已接收。</p>
+  <div class="rk-tablewrap"><table>
+    <thead><tr><th>操作</th><th>接口</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>提问</td><td><code>POST /api/chat</code></td><td>启动本轮，通过 SSE 返回进度。断开连接不取消已接收的任务。</td></tr>
+      <tr><td>刷新或重连</td><td><code>GET /api/sessions/:id</code></td><td>读已保存的历史和轮次状态。已结束就展示结果，不再提交问题。</td></tr>
+      <tr><td>继续看进度</td><td><code>GET /api/chat/events</code></td><td>查询参数带两个编号。先用快照替换本轮内容，再接收后续事件。</td></tr>
+      <tr><td>停止本轮</td><td><code>POST /api/chat/stop</code></td><td>请求体带两个编号。重复停止不重复收尾，迟到的 T1 请求不能停止 T2。</td></tr>
+    </tbody>
+  </table></div>
+  <p><strong>查询和订阅之间，任务刚好结束怎么办？</strong>订阅时由服务端同时取得快照并接上后续事件。若 T1 已结束，直接返回已保存的终态并关闭流。运行中的快照可含尚未写盘的文字，只用于展示，不逐字重放。</p>
+  <p><strong>没收到提交回执怎么办？</strong>先查原轮次，重发沿用原号。收到 <code>409 duplicate_turn</code> 就查看原轮次。主动再问才换号；同会话还在忙时返回 <code>409 busy</code>，保留草稿，不排队、不抢占。</p>
+  <h3>一个会话只有一个写入者</h3>
+  <p>不同会话可并发。执行和恢复都要持有同一把会话写锁。若命令行持锁，Web 只展示已保存的内容和占用状态，不接管、不恢复。实时订阅和停止只针对本服务托管的 Run。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s7" data-answer="哪些失败可以交给模型解释，哪些必须停止？">错误与用户提示</h2>
+  <p><strong>页面失去连接，不代表模型失去连接。</strong>只有整轮失败或中断，核心才用 <code>turn/end</code> 记录 <code>failed</code> 或 <code>interrupted</code> 及原因，发 <code>error</code>，不发 <code>done</code>。</p>
+  <div class="rk-tablewrap"><table>
+    <thead><tr><th>情况</th><th>处理</th><th>用户看到什么</th></tr></thead>
+    <tbody>
+      <tr><td>页面的 SSE 意外中断</td><td>只移除订阅。重连查状态，不把半截文字当答案。</td><td>连接已断开，正在确认任务状态。</td></tr>
+      <tr><td>停止请求未收到回执</td><td>查原轮次，仍在运行时可再次停止同一轮。</td><td>尚未确认停止，不显示「已停止」。</td></tr>
+      <tr><td>抓取超时或报错</td><td>保存错误结果并交给模型，除非整轮已取消。</td><td>工具卡显示失败，模型可解释原因。</td></tr>
+      <tr><td>模型请求失败或流中报错</td><td>按 <code>http</code>、<code>network</code> 或 <code>stream</code> 分类，结束本轮。</td><td>说明失败原因，如“鉴权失败，请检查密钥”。</td></tr>
+      <tr><td>模型流提前断开</td><td>没收到 <code>message_stop</code>，记为中断，不执行本步工具。</td><td>回复中断，未完成。</td></tr>
+      <tr><td>回复截断、拒答或无效调用</td><td>本轮失败，不调用工具。包括 <code>max_tokens</code> 和结束原因与内容不符。</td><td>显示具体原因，如“回复达到长度上限”。</td></tr>
+      <tr><td>写入或同步失败</td><td>停止调用，暂停写入。结束记录也可能没写成，重新打开时先校验。</td><td>保存失败，请检查磁盘并重新打开会话。</td></tr>
+      <tr><td>仅末行缺换行符</td><td>验证前面所有行，备份残片，再截到最后一个换行符并同步。</td><td>最后一条记录未写完，已保留残片。</td></tr>
+      <tr><td>完整行损坏、序号跳变、配对冲突或未知版本</td><td>保留原文件，停止写入和推理。即使是最后一条完整行也不跳过。</td><td>会话只读，显示异常行号和原因。</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s8" data-answer="怎样证明没有重复抓取，也没有把半截回复当成答案？">验收用例</h2>
+  <p>用模拟模型和抓取工具控制中断位置。核对请求次数、会话记录和运行事件。缺少 <code>turn/end</code> 时，先确认有没有任务仍在执行，再查最后一个步骤号和调用号。</p>
+  <div class="rk-tablewrap"><table>
+    <thead><tr><th>测试条件</th><th>必须观察到的结果</th></tr></thead>
+    <tbody>
+      <tr><td>分别直调核心、经 Web 和命令行运行同一案例</td><td>核心不启动 HTTP 服务。SSE 解码后与命令行收到的 <code>AgentEvent</code> 顺序、内容一致。</td></tr>
+      <tr><td>网页案例，参数分片送达</td><td>模型请求 2 次、抓取 1 次，C1 配对。答案保存后只发 1 次 <code>done</code>。</td></tr>
+      <tr><td>抓取时关掉最后一个页面</td><td>无人读流也能完成。重新打开只查询：模型 2 次、抓取 1 次，完整答案保存 1 次。</td></tr>
+      <tr><td>两个页面看 T1，一个不再读流</td><td>慢连接不拖住另一页或执行。重连后内容不重不漏；订阅前刚结束也能读到终态。</td></tr>
+      <tr><td>模拟模型端非成功响应、连接失败和流内错误</td><td>分别得到 <code>http</code>、<code>network</code> 和 <code>stream</code>，不发 <code>done</code>。</td></tr>
+      <tr><td>参数齐了但模型流中断，或第 10 步仍需工具</td><td>本步抓取 0 次，无 <code>done</code>。能区分中断和步数超限。</td></tr>
+      <tr><td>一步请求两次抓取，第一次失败</td><td>第二次仍执行。按调用顺序一次回传两个结果，首项带错误。</td></tr>
+      <tr><td>在模型流中、抓取中、两步之间分别停止</td><td>中止当前请求，不发新请求。只记 1 次中断，收尾后可再提问。</td></tr>
+      <tr><td>重复停止 T1，最后一次请求迟于 T2 启动</td><td>T1 只有一条结束记录，T2 和其他会话正常运行。</td></tr>
+      <tr><td>分别暂停开始记录、结果和答案的磁盘同步</td><td>同步完成前，分别不得抓取、请求下一步或发 <code>done</code>。</td></tr>
+      <tr><td>抓取已生效、写结果前强制结束进程，连续恢复两次</td><td>工具计数仍为 1。C1 只有一条 <code>unknown</code>，界面显示结果未知，序号连续。</td></tr>
+      <tr><td>分别在写开始记录前、保存结果后退出</td><td>前者显示未开始，后者保留原结果。重启不发任何新请求。</td></tr>
+      <tr><td>跨标签页并发；保存答案后断线重发</td><td>并发新轮被拒绝。重发原轮只读回原答案，没有新调用。</td></tr>
+      <tr><td>清空缓存、更换设置后重建请求</td><td>消息、工具定义和设置与原请求一致。</td></tr>
+      <tr><td>分别注入半行、坏行和同步失败</td><td>只有不完整的尾部可隔离；后两种情况不得继续执行或发成功事件。</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s9" data-answer="最小 Agent 要先证明什么？哪些能力可以晚点做？">实施顺序与范围</h2>
+  <ol class="rk-steps">
+    <li><strong>抽出核心。</strong>沿用 #8 的流式协议。模型适配器和循环放入 <code>packages/agent-core</code>，Hono 和 SSE 输出留在 <code>apps/server</code>。</li>
+    <li><strong>只接 web_fetch。</strong>按 #18 调用 DeepSeek 的 <code>POST /v1/tools/fetch</code>，验证两步回答、抓取失败和步数上限。</li>
+    <li><strong>把历史交给核心。</strong>先用内存日志生成模型输入和界面内容。每次 Run 独立执行和取消，不依赖页面是否在读流。</li>
+    <li><strong>验证取消和恢复。</strong>接入 JSONL 文件和会话锁，在写入前后分别中断。重启能读回已保存的内容，不能重复调用工具。做到这里，最小核心才算成立。</li>
+    <li><strong>接入 Web 和命令行。</strong>由 Web 服务托管 Run，按 #9 切换新会话。验证关页继续、重连查看、按轮次停止。命令行用同一案例验证结果和事件。</li>
+    <li><strong>再增加工具。</strong>为 <code>web_search</code>（#19）和 <code>bash</code>（#20）提取共用注册表，拒绝重名。只有 bash 启动子进程，须串行、限时、限制输出，取消时终止子进程。</li>
+  </ol>
+  <h3>自动执行的边界</h3>
+  <p>按 #20 的 v1 决定，用户授权自己的本机 Agent 后，已启用的工具自动执行。README 路线图中的逐次确认后置。首个案例只启用网页抓取；接入 bash 时须明示工作目录与风险，子进程不是沙箱。</p>
+  <h3>何时再做插件？</h3>
+  <p>有独立安装第三方能力的需求后，再开放工具和模型适配器注册，设计发现、卸载与覆盖。用户和项目插件都以宿主权限运行。项目须明确获信任，命令行默认跳过未获信任的项目插件。</p>
+  <p>加载抛错时撤销该插件已登记的注册，报告错误，继续加载其他插件。注销函数（disposer）管不了阻塞、进程退出或未登记的全局修改。</p>
+</section>
+
+<section class="rk-sheet">
+  <h2 id="s10" data-answer="哪些规则来自接口要求，哪些是本项目的设计选择？">设计依据</h2>
+  <div class="rk-tablewrap"><table>
+    <thead><tr><th>可核对的来源</th><th>在本设计中的用途</th></tr></thead>
+    <tbody>
+      <tr><td>tiny-agent #8、PR #17（<code>6d0884f</code>）</td><td>流式基线。适配器解析上游事件，核心生成运行事件，服务端编码 SSE。</td></tr>
+      <tr><td>FreeHand 的 <code>server.py</code>、<code>control.py</code> 和 <code>daemon.py</code></td><td>借鉴同一服务管理多个会话、页面离开后任务继续。这里按轮执行，不要求每个会话常驻实例。</td></tr>
+      <tr><td><code>apps/web/src/services/chat/reply.ts</code>、#9、#15</td><td>Web 的 <code>toRequestMessages()</code> 仍组装历史，目标改由核心生成。入口仍负责本机配置和环境变量回退。</td></tr>
+      <tr><td>DeepSeek《Messages API》《网页抓取》</td><td>参数分片、结束原因、消息配对和网址限制。问题取自 #18，标题与用途来自 example.com。</td></tr>
+      <tr><td>DeepSeek Harness <code>fcc0ad4</code>，<code>packages/core/session/README.md</code></td><td>借鉴请求设置快照，以及未开始与结果未知的区分。恢复时不自动续跑是本项目的选择。</td></tr>
+      <tr><td>Pi《Extensions》《Run Pi safely》</td><td>项目扩展是可执行代码。信任决定与工具授权是两个不同的问题。</td></tr>
+    </tbody>
+  </table></div>
+</section>

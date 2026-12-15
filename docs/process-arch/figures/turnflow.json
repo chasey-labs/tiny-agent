@@ -1,0 +1,22 @@
+{
+  "id": "turnflow",
+  "theme": "paper",
+  "size": [640, 300],
+  "caption": "一次模型回复结束后，核心有三种选择。只有工具结果全部保存，才沿左侧箭头再次请求模型。",
+  "nodes": [
+    {"id": "request", "kind": "card", "x": 18, "y": 34, "w": 164, "h": 74, "title": "请求模型", "body": "接收文字和工具参数"},
+    {"id": "check", "kind": "diamond", "x": 226, "y": 14, "w": 188, "h": 114, "tint": "amber", "title": "检查回复", "body": "内容与结束原因"},
+    {"id": "answer", "kind": "card", "x": 458, "y": 34, "w": 164, "h": 74, "tint": "blue", "title": "答案完整", "body": "先保存答案，再发 done"},
+    {"id": "tool", "kind": "card", "x": 238, "y": 204, "w": 164, "h": 74, "tint": "amber", "title": "执行 web_fetch", "body": "校验通过，先写开始记录"},
+    {"id": "results", "kind": "card", "x": 18, "y": 204, "w": 164, "h": 74, "tint": "amber", "title": "保存抓取结果", "body": "与原调用按编号配对"},
+    {"id": "stop", "kind": "card", "x": 458, "y": 204, "w": 164, "h": 74, "tint": "red", "title": "回复不完整或有误", "body": "停止本轮，不执行工具"}
+  ],
+  "edges": [
+    {"from": "request", "to": "check"},
+    {"from": "check", "to": "answer", "tint": "blue"},
+    {"from": "check", "to": "tool", "tint": "amber"},
+    {"from": "tool", "to": "results", "tint": "amber"},
+    {"from": "results", "to": "request", "tint": "amber"},
+    {"from": "check", "to": "stop", "from_side": "bottom", "to_side": "top", "curve": -0.12, "dashed": true, "tint": "red"}
+  ]
+}

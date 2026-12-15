@@ -1,0 +1,22 @@
+{
+  "id": "session",
+  "theme": "paper",
+  "size": [640, 300],
+  "caption": "上排是页面订阅的实时进度，下排是会话的持久记录。重连先查历史，任务还在运行才重新订阅。",
+  "nodes": [
+    {"id": "delta", "kind": "card", "x": 18, "y": 32, "w": 158, "h": 76, "title": "生成中的文字", "body": "片段只用于实时显示"},
+    {"id": "live", "kind": "card", "x": 224, "y": 32, "w": 166, "h": 76, "tint": "blue", "title": "推送运行事件", "body": "按轮次分发 AgentEvent"},
+    {"id": "view", "kind": "card", "x": 450, "y": 32, "w": 172, "h": 76, "tint": "blue", "title": "浏览器界面", "body": "可随时离开或重新订阅"},
+    {"id": "facts", "kind": "card", "x": 18, "y": 192, "w": 158, "h": 76, "title": "可恢复的记录", "body": "输入、回复、工具状态"},
+    {"id": "log", "kind": "card", "x": 224, "y": 192, "w": 166, "h": 76, "tint": "amber", "title": "会话日志", "body": "SessionEvent"},
+    {"id": "model", "kind": "card", "x": 450, "y": 192, "w": 172, "h": 76, "title": "模型输入", "body": "完整消息和配对的结果"}
+  ],
+  "edges": [
+    {"from": "delta", "to": "live", "tint": "blue"},
+    {"from": "live", "to": "view", "tint": "blue"},
+    {"from": "facts", "to": "log", "tint": "amber"},
+    {"from": "log", "to": "live", "tint": "amber"},
+    {"from": "log", "to": "view", "from_side": "top", "to_side": "bottom", "dashed": true, "tint": "amber"},
+    {"from": "log", "to": "model", "tint": "amber"}
+  ]
+}

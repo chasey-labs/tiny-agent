@@ -1,0 +1,26 @@
+{
+  "id": "overview",
+  "theme": "paper",
+  "size": [636, 346],
+  "caption": "一个 Web 服务可以同时执行多个会话的任务。命令行（虚线）也能独立调用同一个核心库，不必先启动 Web 服务。",
+  "nodes": [
+    {"id": "node", "kind": "group", "x": 160, "y": 12, "w": 464, "h": 322, "title": "一个 Node.js 进程（Web 或命令行）"},
+    {"id": "browser", "kind": "card", "x": 14, "y": 48, "w": 130, "h": 72, "title": "浏览器", "body": "提问、订阅、停止"},
+    {"id": "log", "kind": "card", "x": 14, "y": 148, "w": 130, "h": 72, "title": "会话日志", "body": "每个会话一份文件"},
+    {"id": "terminal", "kind": "card", "x": 14, "y": 248, "w": 130, "h": 72, "title": "终端", "body": "输入任务，读输出"},
+    {"id": "server", "kind": "card", "x": 182, "y": 48, "w": 164, "h": 72, "tint": "blue", "title": "Web 服务", "body": "托管任务，分发进度"},
+    {"id": "core", "kind": "card", "x": 182, "y": 148, "w": 164, "h": 72, "tint": "amber", "title": "Agent 核心库", "body": "每轮调用一次 runTurn"},
+    {"id": "cli", "kind": "card", "x": 182, "y": 248, "w": 164, "h": 72, "tint": "blue", "title": "命令行入口", "body": "直接运行，不启服务"},
+    {"id": "provider", "kind": "card", "x": 426, "y": 72, "w": 176, "h": 72, "title": "模型适配器", "body": "请求模型，解析回复"},
+    {"id": "fetch", "kind": "card", "x": 426, "y": 224, "w": 176, "h": 72, "title": "web_fetch", "body": "调用 DeepSeek 抓取接口"}
+  ],
+  "edges": [
+    {"from": "browser", "to": "server", "tint": "blue"},
+    {"from": "server", "to": "core", "tint": "blue"},
+    {"from": "terminal", "to": "cli", "dashed": true, "tint": "blue"},
+    {"from": "cli", "to": "core", "dashed": true, "tint": "blue"},
+    {"from": "core", "to": "provider", "from_side": "right", "to_side": "left", "curve": -0.12, "tint": "amber"},
+    {"from": "core", "to": "fetch", "from_side": "right", "to_side": "left", "curve": 0.12, "tint": "amber"},
+    {"from": "core", "to": "log", "tint": "amber"}
+  ]
+}
