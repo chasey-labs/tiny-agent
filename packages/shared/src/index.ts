@@ -36,14 +36,20 @@ export type AgentEvent =
   | { type: 'text'; text: string }
   /** 思考增量（折叠卡） */
   | { type: 'thinking'; text: string }
-  /** 累计用量，每轮一次，done 之前 */
-  | { type: 'usage'; usage: unknown }
+  /** 累计用量，每轮一次，done 之前。跨步相加得出；某步缺报时 incomplete=true，不当作零 */
+  | { type: 'usage'; usage: unknown; incomplete?: boolean }
+  /** 工具开始执行（loop 校验通过后逐个发出），callId 配对三件事 */
+  | { type: 'tool_started'; callId: string; name: string; input: unknown }
+  /** 工具产出（错误时携带错误文本），UI 据此渲染卡片内容 */
+  | { type: 'tool_output'; callId: string; output: string }
+  /** 工具收尾：isError 区分执行失败与成功，取消不是工具失败 */
+  | { type: 'tool_finished'; callId: string; isError: boolean }
   /** 唯一完整终界；done 之前流结束一律按不完整处理 */
   | { type: 'done' }
-  /** 统一错误形态。kind：http=流开始前非 200；stream=上游错误帧；interrupted=流不完整中断；network=上游不可达；invalid=回复内容不可用（截断/拒答/协议矛盾等） */
+  /** 统一错误形态。kind：http=流开始前非 200；stream=上游错误帧；interrupted=流不完整中断；network=上游不可达；invalid=回复内容不可用（截断/拒答/协议矛盾等）；step_limit=轮内步数超限 */
   | {
       type: 'error'
-      kind: 'http' | 'stream' | 'interrupted' | 'network' | 'invalid'
+      kind: 'http' | 'stream' | 'interrupted' | 'network' | 'invalid' | 'step_limit'
       message: string
       status?: number
     }

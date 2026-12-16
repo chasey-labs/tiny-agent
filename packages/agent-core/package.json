@@ -7,7 +7,8 @@
   "exports": {
     "./agent/loop": "./src/agent/loop.ts",
     "./providers/deepseek": "./src/providers/deepseek.ts",
-    "./providers/types": "./src/providers/types.ts"
+    "./providers/types": "./src/providers/types.ts",
+    "./tools/web-fetch": "./src/tools/web-fetch.ts"
   },
   "scripts": {
     "type": "tsc -p tsconfig.json",

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
 import { runLoop } from '@tiny-agent/agent-core/agent/loop'
 import { streamDeepSeek } from '@tiny-agent/agent-core/providers/deepseek'
+import { createWebFetchTool } from '@tiny-agent/agent-core/tools/web-fetch'
 import { createApp } from './app.js'
 
 const VALID_BODY = {
@@ -197,14 +198,14 @@ describe('POST /api/chat 流式架构', () => {
   })
 
   it('直调核心与经 /api/chat 消费：AgentEvent 内容与顺序一致，直调不需要端口和真 Key', async () => {
-    // 直调核心：同一个假上游、假 Key，不经过任何 HTTP 层
+    // 直调核心：同一个假上游、假 Key，不经过任何 HTTP 层（接线方式与 chat.ts 相同）
+    const directDeps = { apiKey: 'sk-fake', fetchImpl: mockFetchWith(sseResponse(SSE_OK)) }
     const direct: AgentEvent[] = []
-    const gen = runLoop(
-      streamDeepSeek(VALID_BODY, {
-        apiKey: 'sk-fake',
-        fetchImpl: mockFetchWith(sseResponse(SSE_OK)),
-      })
-    )
+    const gen = runLoop({
+      request: VALID_BODY,
+      callModel: (body) => streamDeepSeek(body, directDeps),
+      tools: [createWebFetchTool(directDeps)],
+    })
     for await (const event of gen) {direct.push(event)}
 
     const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(SSE_OK)) })
@@ -265,6 +266,72 @@ describe('POST /api/chat 流式架构', () => {
 
     const noKey = createApp({ getApiKey: () => undefined, fetchImpl: upstream })
     expect((await postChat(noKey)).status).toBe(503)
+  })
+})
+
+describe('POST /api/chat 工具闭环（tracer bullet）', () => {
+  const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+
+  // 第一步：模型要求抓取 example.com；第二步：读到结果后回答
+  const STEP1 = [
+    frame('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } }),
+    frame('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '我去看看' } }),
+    frame('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig-1' } }),
+    frame('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    frame('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'C1', name: 'web_fetch', input: {} } }),
+    frame('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"url":"https://exam' } }),
+    frame('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: 'ple.com"}' } }),
+    frame('content_block_stop', { type: 'content_block_stop', index: 1 }),
+    frame('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { input_tokens: 10, output_tokens: 5 } }),
+    frame('message_stop', { type: 'message_stop' }),
+  ]
+  const STEP2 = [
+    frame('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    frame('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '这是示例域名' } }),
+    frame('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    frame('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { input_tokens: 30, output_tokens: 8 } }),
+    frame('message_stop', { type: 'message_stop' }),
+  ]
+
+  it('一次提问、两次模型请求、一次抓取：tool_result 配对回传，done 一次', async () => {
+    const modelCalls: string[] = []
+    const fetchCalls: string[] = []
+    const smartFetch = vi.fn(async (url: unknown) => {
+      const u = String(url)
+      if (u.includes('/anthropic/v1/messages')) {
+        modelCalls.push(u)
+        const frames = modelCalls.length === 1 ? STEP1 : STEP2
+        return new Response(new TextEncoder().encode(frames.join('')), { status: 200 })
+      }
+      if (u.includes('/v1/tools/fetch')) {
+        fetchCalls.push(u)
+        return new Response(JSON.stringify({ title: 'Example Domain', content: '示例正文' }), { status: 200 })
+      }
+      throw new Error(`未预期的请求：${u}`)
+    }) as unknown as typeof fetch & ReturnType<typeof vi.fn>
+
+    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: smartFetch })
+    const events = await readEvents(await postChat(app))
+
+    expect(modelCalls).toHaveLength(2)
+    expect(fetchCalls).toHaveLength(1)
+    expect(events.map((e) => e.type)).toEqual([
+      'thinking',
+      'tool_started',
+      'tool_output',
+      'tool_finished',
+      'text',
+      'usage',
+      'done',
+    ])
+    expect(events.find((e) => e.type === 'tool_started')).toMatchObject({ callId: 'C1', name: 'web_fetch' })
+    expect(events.find((e) => e.type === 'tool_output')).toMatchObject({
+      callId: 'C1',
+      output: '# Example Domain\n\n示例正文',
+    })
+    expect(events.find((e) => e.type === 'usage')).toMatchObject({
+      usage: { input_tokens: 40, output_tokens: 13 },
+    })
   })
 })
 

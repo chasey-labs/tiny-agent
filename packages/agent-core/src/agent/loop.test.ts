@@ -1,78 +1,305 @@
-// loop.test.ts - loop 裁决测试：手写 ModelEvent 流 → AgentEvent
-// 不碰 SSE、不碰网络：loop 只消费适配层契约，这正是"循环不解析原始 SSE"的形态
+// loop.test.ts - loop 多步驱动测试：脚本化假模型 + 假工具，不碰 SSE、不碰网络
 import { describe, expect, it } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
-import { runLoop } from './loop.js'
-import type { AssistantMessage, ModelEvent } from '../providers/types.js'
+import { runLoop, type LoopTool, type ToolResult } from './loop.js'
+import type { AssistantMessage, ContentBlock, ModelEvent } from '../providers/types.js'
 
 async function* eventsOf(list: ModelEvent[]): AsyncGenerator<ModelEvent, void, void> {
   for (const event of list) {yield event}
 }
 
-async function collect(events: ModelEvent[]): Promise<AgentEvent[]> {
+const message = (content: ContentBlock[]): AssistantMessage => ({ role: 'assistant', content })
+const finishWith = (stopReason: string, content: ContentBlock[]): ModelEvent => ({
+  type: 'finish',
+  stopReason,
+  message: message(content),
+})
+const endTurn = (text: string): ModelEvent[] => [finishWith('end_turn', [{ type: 'text', text }])]
+const toolUse = (id: string, url: string): ContentBlock => ({
+  type: 'tool_use',
+  id,
+  name: 'web_fetch',
+  input: { url },
+})
+
+/** 脚本化模型：每次调用取下一步脚本，深拷贝记录请求体（messages 数组跨步可变） */
+function modelScript(steps: ModelEvent[][]) {
+  const requests: Record<string, unknown>[] = []
+  const callModel = (body: Record<string, unknown>): AsyncGenerator<ModelEvent, void, void> => {
+    requests.push(JSON.parse(JSON.stringify(body)) as Record<string, unknown>)
+    const script = steps[requests.length - 1]
+    if (!script) {throw new Error(`模型被请求第 ${requests.length} 次，超出脚本`)}
+    return eventsOf(script)
+  }
+  return { callModel, requests }
+}
+
+/** 假工具：validate/execute 可按测试定制 */
+function fakeTool(overrides?: {
+  validate?: (input: unknown) => string | null
+  execute?: (call: { id: string; name: string; input: unknown }) => Promise<ToolResult>
+}): LoopTool & { executeCalls: unknown[] } {
+  const executeCalls: unknown[] = []
+  const base: LoopTool = {
+    name: 'web_fetch',
+    schema: { name: 'web_fetch', input_schema: {} },
+    validate: () => null,
+    execute: async () => ({ content: '网页正文' }),
+  }
+  const tool: LoopTool & { executeCalls: unknown[] } = {
+    ...base,
+    ...overrides,
+    executeCalls,
+    execute: async (call) => {
+      executeCalls.push(JSON.parse(JSON.stringify(call)))
+      return (overrides?.execute ?? base.execute)(call)
+    },
+  }
+  return tool
+}
+
+async function collect(
+  gen: AsyncGenerator<AgentEvent, void, void>
+): Promise<AgentEvent[]> {
   const out: AgentEvent[] = []
-  for await (const event of runLoop(eventsOf(events))) {out.push(event)}
+  for await (const event of gen) {out.push(event)}
   return out
 }
 
-const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: '你好' }] }
-const finish = (stopReason: string): ModelEvent => ({ type: 'finish', stopReason, message })
+const REQUEST = {
+  model: 'test-model',
+  messages: [{ role: 'user', content: '帮我看看 example.com 讲了什么？' }],
+}
 
-describe('runLoop 终界裁决', () => {
-  it('end_turn：done 恰好一次，是最后一个事件', async () => {
-    const events = await collect([
-      { type: 'thinking_delta', text: '嗯' },
-      { type: 'text_delta', text: '你好' },
-      { type: 'usage', usage: { output_tokens: 10 } },
-      finish('end_turn'),
+describe('runLoop 多步闭环', () => {
+  it('网页案例：两次模型请求一次抓取，第二请求带原问题、签名助手消息和配对的 tool_result', async () => {
+    const { callModel, requests } = modelScript([
+      [
+        { type: 'thinking_delta', text: '我去看看' },
+        { type: 'usage', usage: { input_tokens: 10, output_tokens: 5 } },
+        finishWith('tool_use', [
+          { type: 'thinking', thinking: '我去看看', signature: 'sig-1' },
+          toolUse('C1', 'https://example.com'),
+        ]),
+      ],
+      [
+        { type: 'text_delta', text: '是示例域名' },
+        { type: 'usage', usage: { input_tokens: 30, output_tokens: 8 } },
+        finishWith('end_turn', [{ type: 'text', text: '是示例域名' }]),
+      ],
     ])
-    expect(events).toEqual([
-      { type: 'thinking', text: '嗯' },
-      { type: 'text', text: '你好' },
-      { type: 'usage', usage: { output_tokens: 10 } },
-      { type: 'done' },
+    const tool = fakeTool()
+
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [tool] }))
+
+    // 计数：模型 2 次、抓取 1 次、done 1 次
+    expect(requests).toHaveLength(2)
+    expect(tool.executeCalls).toHaveLength(1)
+    expect(events.filter((e) => e.type === 'done')).toHaveLength(1)
+
+    // 第二次请求体：原问题 + 完整助手消息（保留思考签名）+ 紧随的 tool_result（tool_use_id=C1）
+    const msgs = requests[1]?.messages as unknown[]
+    expect(msgs).toHaveLength(3)
+    expect(msgs[0]).toEqual(REQUEST.messages[0])
+    expect(msgs[1]).toEqual({
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: '我去看看', signature: 'sig-1' },
+        { type: 'tool_use', id: 'C1', name: 'web_fetch', input: { url: 'https://example.com' } },
+      ],
+    })
+    expect(msgs[2]).toEqual({
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: 'C1', content: '网页正文' }],
+    })
+    // tools 用核心声明覆盖，messages 与 tools 并存
+    expect(requests[1]?.tools).toEqual([{ name: 'web_fetch', input_schema: {} }])
+
+    // 工具三事件按调用号配对、顺序正确；usage 跨步相加在 done 前
+    const seq = events.map((e) => e.type)
+    expect(seq).toEqual([
+      'thinking',
+      'tool_started',
+      'tool_output',
+      'tool_finished',
+      'text',
+      'usage',
+      'done',
+    ])
+    const started = events.find((e) => e.type === 'tool_started')
+    const finished = events.find((e) => e.type === 'tool_finished')
+    expect(started).toMatchObject({ callId: 'C1', name: 'web_fetch' })
+    expect(finished).toMatchObject({ callId: 'C1', isError: false })
+    const usage = events.find((e) => e.type === 'usage')
+    expect(usage).toMatchObject({ usage: { input_tokens: 40, output_tokens: 13 } })
+    expect(usage).not.toMatchObject({ incomplete: true })
+  })
+
+  it('客户端自带的 tools 被核心声明覆盖', async () => {
+    const { callModel, requests } = modelScript([endTurn('好')])
+    const tool = fakeTool()
+    await collect(
+      runLoop({ request: { ...REQUEST, tools: [{ name: 'evil_tool' }] }, callModel, tools: [tool] })
+    )
+    expect(requests[0]?.tools).toEqual([{ name: 'web_fetch', input_schema: {} }])
+  })
+
+  it('同批第二项参数无效：整批执行 0 次，错误按序标错回传，模型仍拿到反馈', async () => {
+    const { callModel, requests } = modelScript([
+      [finishWith('tool_use', [toolUse('C1', 'https://a.example'), toolUse('C2', 'bad')])],
+      endTurn('明白，换个网址'),
+    ])
+    const tool = fakeTool({
+      validate: (input) => {
+        const url = (input as { url?: string }).url
+        return url !== undefined && url.startsWith('http') ? null : 'url 无效'
+      },
+    })
+
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [tool] }))
+
+    expect(tool.executeCalls).toHaveLength(0) // 整批执行 0 次
+    const msgs = requests[1]?.messages as unknown[]
+    const toolResultMsg = msgs[2] as { content: unknown[] }
+    expect(toolResultMsg.content).toEqual([
+      { type: 'tool_result', tool_use_id: 'C1', content: '同批其他调用参数无效，本调用未执行', is_error: true },
+      { type: 'tool_result', tool_use_id: 'C2', content: 'url 无效', is_error: true },
+    ])
+    expect(events.filter((e) => e.type === 'done')).toHaveLength(1) // 模型修正后正常收官
+    expect(events.some((e) => e.type === 'tool_started')).toBe(false) // 未执行，无工具事件
+  })
+
+  it('第一项执行失败不阻止第二项：按序执行、按序合在一条消息、失败项标错', async () => {
+    const { callModel, requests } = modelScript([
+      [finishWith('tool_use', [toolUse('C1', 'https://a.example'), toolUse('C2', 'https://b.example')])],
+      endTurn('综合两个结果'),
+    ])
+    const tool = fakeTool({
+      execute: async (call) =>
+        call.id === 'C1' ? { content: '抓取失败（HTTP 404）', isError: true } : { content: 'B 站正文' },
+    })
+
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [tool] }))
+
+    expect(tool.executeCalls).toHaveLength(2)
+    const msgs = requests[1]?.messages as unknown[]
+    const toolResultMsg = msgs[2] as { role: string; content: unknown[] }
+    expect(toolResultMsg.role).toBe('user')
+    expect(toolResultMsg.content).toEqual([
+      { type: 'tool_result', tool_use_id: 'C1', content: '抓取失败（HTTP 404）', is_error: true },
+      { type: 'tool_result', tool_use_id: 'C2', content: 'B 站正文' },
+    ])
+    // 三事件两组配对：C1 失败、C2 成功
+    const finishedEvents = events.filter((e) => e.type === 'tool_finished')
+    expect(finishedEvents).toEqual([
+      { type: 'tool_finished', callId: 'C1', isError: true },
+      { type: 'tool_finished', callId: 'C2', isError: false },
     ])
   })
 
-  it('tool_use：没有启用工具时明确报错，不发 done', async () => {
-    const events = await collect([finish('tool_use')])
-    expect(events).toHaveLength(1)
-    expect(events[0]).toMatchObject({ type: 'error', kind: 'invalid' })
-    expect(events[0]).not.toMatchObject({ type: 'done' })
-    if (events[0]?.type === 'error') {expect(events[0].message).toContain('工具') }
-  })
-
-  it('max_tokens：报长度上限，不发 done', async () => {
-    const events = await collect([finish('max_tokens')])
-    expect(events).toHaveLength(1)
-    expect(events[0]).toMatchObject({ type: 'error', kind: 'invalid' })
-    if (events[0]?.type === 'error') {expect(events[0].message).toContain('长度') }
-  })
-
-  it('refusal：报拒答，不发 done', async () => {
-    const events = await collect([finish('refusal')])
-    expect(events[0]).toMatchObject({ type: 'error', kind: 'invalid' })
-  })
-
-  it('未知结束原因：报错，不发 done', async () => {
-    const events = await collect([finish('pause_turn')])
-    expect(events[0]).toMatchObject({ type: 'error', kind: 'invalid' })
-    if (events[0]?.type === 'error') {expect(events[0].message).toContain('pause_turn') }
-  })
-
-  it('error 透传后结束，不发 done', async () => {
-    const events = await collect([
-      { type: 'text_delta', text: '半' },
-      { type: 'error', kind: 'stream', message: 'upstream timeout' },
+  it('未知工具名：整批校验失败，执行 0 次', async () => {
+    const unknownTool: ContentBlock = { type: 'tool_use', id: 'C9', name: 'bash', input: {} }
+    const { callModel, requests } = modelScript([
+      [finishWith('tool_use', [unknownTool])],
+      endTurn('没有这个工具'),
     ])
+    const tool = fakeTool()
+    await collect(runLoop({ request: REQUEST, callModel, tools: [tool] }))
+    expect(tool.executeCalls).toHaveLength(0)
+    const msgs = requests[1]?.messages as unknown[]
+    expect(JSON.stringify(msgs[2])).toContain('未知工具')
+  })
+})
+
+describe('runLoop 步数上限', () => {
+  it('最后一步仍要求工具：不执行该批，报 step_limit，不发 done', async () => {
+    const { callModel, requests } = modelScript([
+      [finishWith('tool_use', [toolUse('C1', 'https://a.example')])],
+      [finishWith('tool_use', [toolUse('C2', 'https://a.example')])],
+      [finishWith('tool_use', [toolUse('C3', 'https://a.example')])],
+    ])
+    const tool = fakeTool()
+
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [tool], maxSteps: 3 }))
+
+    expect(requests).toHaveLength(3)
+    expect(tool.executeCalls).toHaveLength(2) // 第 3 步的调用不执行
+    const last = events[events.length - 1]
+    expect(last).toMatchObject({ type: 'error', kind: 'step_limit' })
+    expect(events.some((e) => e.type === 'done')).toBe(false)
+  })
+
+  it('最后一步正常回答：可以 done', async () => {
+    const { callModel } = modelScript([
+      [finishWith('tool_use', [toolUse('C1', 'https://a.example')])],
+      [finishWith('tool_use', [toolUse('C2', 'https://a.example')])],
+      endTurn('终于答完'),
+    ])
+    const tool = fakeTool()
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [tool], maxSteps: 3 }))
+    expect(events[events.length - 1]).toEqual({ type: 'done' })
+  })
+})
+
+describe('runLoop 终界裁决与异常', () => {
+  it('max_tokens：报 invalid 不发 done，不再请求', async () => {
+    const { callModel, requests } = modelScript([[finishWith('max_tokens', [{ type: 'text', text: '半' }])]])
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [fakeTool()] }))
+    expect(events[events.length - 1]).toMatchObject({ type: 'error', kind: 'invalid' })
+    expect(requests).toHaveLength(1)
+  })
+
+  it('refusal / 未知结束原因：报 invalid 不发 done', async () => {
+    for (const reason of ['refusal', 'pause_turn']) {
+      const { callModel } = modelScript([[finishWith(reason, [{ type: 'text', text: 'x' }])]])
+      const events = await collect(runLoop({ request: REQUEST, callModel, tools: [fakeTool()] }))
+      expect(events[events.length - 1]).toMatchObject({ type: 'error', kind: 'invalid' })
+      expect(events.some((e) => e.type === 'done')).toBe(false)
+    }
+  })
+
+  it('适配层 error 透传后收场，不发 done', async () => {
+    const { callModel } = modelScript([
+      [{ type: 'text_delta', text: '半' }, { type: 'error', kind: 'stream', message: 'upstream timeout' }],
+    ])
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [fakeTool()] }))
     expect(events).toEqual([
       { type: 'text', text: '半' },
       { type: 'error', kind: 'stream', message: 'upstream timeout' },
     ])
   })
 
-  it('流耗尽却无 finish/error：按 interrupted 处理', async () => {
-    const events = await collect([{ type: 'text_delta', text: '半' }])
-    expect(events[events.length - 1]).toMatchObject({ type: 'error', kind: 'interrupted' })
+  it('usage 缺报的步：总量标记 incomplete，不当作零', async () => {
+    const { callModel } = modelScript([
+      [
+        { type: 'usage', usage: { input_tokens: 10, output_tokens: 5 } },
+        finishWith('tool_use', [toolUse('C1', 'https://a.example')]),
+      ],
+      // 第二步没有 usage 事件
+      [finishWith('end_turn', [{ type: 'text', text: '好' }])],
+    ])
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [fakeTool()] }))
+    const usage = events.find((e) => e.type === 'usage')
+    expect(usage).toMatchObject({ usage: { input_tokens: 10, output_tokens: 5 }, incomplete: true })
+  })
+})
+
+describe('runLoop 工具异常', () => {
+  it('execute 抛异常：归一为失败工具结果，不炸 loop', async () => {
+    const { callModel, requests } = modelScript([
+      [finishWith('tool_use', [toolUse('C1', 'https://a.example')])],
+      endTurn('工具挂了'),
+    ])
+    const tool = fakeTool({
+      execute: async () => {
+        throw new Error('socket hangup')
+      },
+    })
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [tool] }))
+    const finished = events.find((e) => e.type === 'tool_finished')
+    expect(finished).toMatchObject({ callId: 'C1', isError: true })
+    const msgs = requests[1]?.messages as unknown[]
+    expect(JSON.stringify(msgs[2])).toContain('socket hangup')
+    expect(events.filter((e) => e.type === 'done')).toHaveLength(1)
   })
 })

@@ -4,6 +4,7 @@ import type { Context } from 'hono'
 import { isChatRequest, type AgentEvent, type ApiErrorBody } from '@tiny-agent/shared'
 import { runLoop } from '@tiny-agent/agent-core/agent/loop'
 import { streamDeepSeek } from '@tiny-agent/agent-core/providers/deepseek'
+import { createWebFetchTool } from '@tiny-agent/agent-core/tools/web-fetch'
 import { encodeSse, pumpEvents } from './stream/pump.js'
 
 export type ChatDeps = {
@@ -44,13 +45,18 @@ export const chatProxy =
     const controller = new AbortController()
     c.req.raw.signal.addEventListener('abort', () => controller.abort())
 
-    const modelEvents = streamDeepSeek(body, {
+    const deps = {
       apiKey,
       signal: controller.signal,
       ...(upstreamOrigin !== undefined ? { upstreamOrigin } : {}),
       ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+    }
+    const agentEvents: AsyncGenerator<AgentEvent, void, void> = runLoop({
+      request: body,
+      callModel: (requestBody) => streamDeepSeek(requestBody, deps),
+      tools: [createWebFetchTool(deps)],
+      signal: controller.signal,
     })
-    const agentEvents: AsyncGenerator<AgentEvent, void, void> = runLoop(modelEvents)
 
     const stream = pumpEvents(agentEvents, encodeSse, () => controller.abort())
     return new Response(stream, { status: 200, headers: SSE_HEADERS })
