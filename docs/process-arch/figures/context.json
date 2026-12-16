@@ -1,0 +1,27 @@
+{
+  "id": "context",
+  "theme": "paper",
+  "size": [760, 318],
+  "caption": "两轮提问，三次模型请求。上排的编号是消息顺序，不是日志序号。下排的箭头指明每次请求能看到哪一条为止。",
+  "nodes": [
+    {"id": "history", "kind": "group", "x": 10, "y": 10, "w": 740, "h": 128, "title": "会话保留的消息 · 按发生顺序追加"},
+    {"id": "requests", "kind": "group", "x": 10, "y": 180, "w": 740, "h": 128, "title": "模型输入"},
+    {"id": "question", "kind": "card", "x": 26, "y": 50, "w": 124, "h": 72, "title": "1 · 用户提问", "body": "网页讲了什么？"},
+    {"id": "call", "kind": "card", "x": 172, "y": 50, "w": 124, "h": 72, "tint": "amber", "title": "2 · 助手调用", "body": "请求抓取 C1"},
+    {"id": "result", "kind": "card", "x": 318, "y": 50, "w": 124, "h": 72, "tint": "amber", "title": "3 · 工具结果", "body": "C1 返回网页"},
+    {"id": "answer", "kind": "card", "x": 464, "y": 50, "w": 124, "h": 72, "title": "4 · 助手回答", "body": "供文档举例使用"},
+    {"id": "followup", "kind": "card", "x": 610, "y": 50, "w": 124, "h": 72, "title": "5 · 用户追问", "body": "翻译成日语"},
+    {"id": "decide", "kind": "card", "x": 22, "y": 220, "w": 132, "h": 72, "tint": "blue", "title": "第 1 轮第 1 步", "body": "只读第 1 条"},
+    {"id": "read", "kind": "card", "x": 298, "y": 220, "w": 164, "h": 72, "tint": "blue", "title": "第 1 轮第 2 步", "body": "读第 1 至 3 条"},
+    {"id": "translate", "kind": "card", "x": 606, "y": 220, "w": 132, "h": 72, "tint": "blue", "title": "第 2 轮第 1 步", "body": "读第 1 至 5 条"}
+  ],
+  "edges": [
+    {"from": "question", "to": "call"},
+    {"from": "call", "to": "result", "tint": "amber"},
+    {"from": "result", "to": "answer"},
+    {"from": "answer", "to": "followup"},
+    {"from": "question", "to": "decide", "tint": "blue"},
+    {"from": "result", "to": "read", "tint": "blue"},
+    {"from": "followup", "to": "translate", "tint": "blue"}
+  ]
+}

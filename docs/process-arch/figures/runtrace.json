@@ -1,0 +1,25 @@
+{
+  "id": "runtrace",
+  "theme": "paper",
+  "size": [700, 308],
+  "caption": "验收用的模拟时钟，不是性能实测。模型共用 1.1 秒，抓取用 1.8 秒，写盘等用 0.1 秒。第 4 秒才看到结果，不代表任务跑了 4 秒。",
+  "nodes": [
+    {"id": "run", "kind": "group", "x": 12, "y": 12, "w": 676, "h": 126, "title": "服务端执行 · 会话 S1，轮次 T1"},
+    {"id": "page", "kind": "group", "x": 12, "y": 170, "w": 676, "h": 126, "title": "浏览器查看 · 同一轮，先断开再重连"},
+    {"id": "first", "kind": "card", "x": 28, "y": 52, "w": 136, "h": 68, "title": "模型第 1 步", "body": "0.4 秒，要求抓取"},
+    {"id": "tool", "kind": "card", "x": 198, "y": 52, "w": 138, "h": 68, "tint": "amber", "title": "网页抓取 C1", "body": "1.8 秒，耗时最长"},
+    {"id": "second", "kind": "card", "x": 370, "y": 52, "w": 134, "h": 68, "title": "模型第 2 步", "body": "0.7 秒，给出答案"},
+    {"id": "commit", "kind": "card", "x": 538, "y": 52, "w": 134, "h": 68, "tint": "blue", "title": "第 3 秒完成", "body": "答案与终态已保存"},
+    {"id": "left", "kind": "card", "x": 28, "y": 210, "w": 168, "h": 68, "title": "第 1 秒关页", "body": "抓取还在进行"},
+    {"id": "back", "kind": "card", "x": 266, "y": 210, "w": 168, "h": 68, "title": "第 4 秒重开", "body": "查询 S1 的 T1 轮"},
+    {"id": "display", "kind": "card", "x": 538, "y": 210, "w": 134, "h": 68, "tint": "blue", "title": "读到已完成", "body": "不再请求模型"}
+  ],
+  "edges": [
+    {"from": "first", "to": "tool", "tint": "amber"},
+    {"from": "tool", "to": "second", "tint": "amber"},
+    {"from": "second", "to": "commit", "tint": "blue"},
+    {"from": "left", "to": "back", "dashed": true, "tint": "muted"},
+    {"from": "back", "to": "display", "tint": "blue"},
+    {"from": "commit", "to": "display", "tint": "blue"}
+  ]
+}
