@@ -1,8 +1,8 @@
 // providers/deepseek.ts - DeepSeek 适配层：native SSE → ModelEvent
 // 本文件是唯一允许出现 deepseek 私有协议知识的地方：
-// 事件序列、ping/保活、signature_delta、usage 累计语义、异常三形态都在这里消化
+// 事件序列、ping/保活、签名收集、input_json 分片拼接、usage 累计语义、异常形态都在这里消化
 import { SseParser } from './sse.js'
-import type { ModelEvent } from './types.js'
+import type { AssistantMessage, ContentBlock, ModelEvent } from './types.js'
 
 export type DeepSeekDeps = {
   apiKey: string
@@ -12,6 +12,201 @@ export type DeepSeekDeps = {
 }
 
 const DEFAULT_UPSTREAM = 'https://api.deepseek.com'
+
+/** 协议或内容不自洽：适配层据此归一出 error(kind=invalid) */
+class ProtocolError extends Error {}
+
+type BlockState =
+  | { kind: 'text'; text: string }
+  | { kind: 'thinking'; thinking: string; signature: string }
+  | { kind: 'tool_use'; id: string; name: string; json: string }
+  | { kind: 'ignore' }
+
+/**
+ * 单条助手消息的增量拼装器。
+ * 块按 index 开闭：text/thinking 增量即时上行（UI 打字机），input_json 只拼不发；
+ * 块关闭时定稿（tool_use 此刻解析 JSON）；message_stop 时统一校验并产出 finish。
+ */
+class MessageAssembler {
+  private readonly open = new Map<number, BlockState>()
+  private readonly closed = new Map<number, ContentBlock>()
+  private stopReason: string | undefined
+  private usage: unknown
+
+  /** 返回本帧产生的事件；协议不自洽抛 ProtocolError */
+  feed(event: string | null, data: string): ModelEvent[] {
+    let payload: unknown
+    try {
+      payload = JSON.parse(data)
+    } catch {
+      return []
+    }
+    if (typeof payload !== 'object' || payload === null) {return []}
+    const p = payload as Record<string, unknown>
+
+    // 无名 error data 帧（上游超时形态）：data 里直接是 error 对象
+    if (event === null && typeof p.error === 'object' && p.error !== null) {
+      const message = (p.error as { message?: unknown }).message
+      return [
+        {
+          type: 'error',
+          kind: 'stream',
+          message: typeof message === 'string' ? message : data,
+        },
+      ]
+    }
+
+    switch (event) {
+      case 'content_block_start':
+        return this.blockStart(p)
+      case 'content_block_delta':
+        return this.blockDelta(p)
+      case 'content_block_stop':
+        return this.blockStop(p)
+      case 'message_delta':
+        return this.messageDelta(p)
+      case 'message_stop':
+        return this.messageStop()
+      default:
+        // message_start / ping 及其他未订阅事件：不进 ModelEvent
+        return []
+    }
+  }
+
+  private index(p: Record<string, unknown>): number {
+    if (typeof p.index !== 'number') {throw new ProtocolError('块事件缺少 index')}
+    return p.index
+  }
+
+  private blockStart(p: Record<string, unknown>): ModelEvent[] {
+    const index = this.index(p)
+    const block: Record<string, unknown> =
+      typeof p.content_block === 'object' && p.content_block !== null
+        ? (p.content_block as Record<string, unknown>)
+        : {}
+    const type = block.type
+    if (type === 'text') {
+      this.open.set(index, { kind: 'text', text: '' })
+    } else if (type === 'thinking') {
+      this.open.set(index, { kind: 'thinking', thinking: '', signature: '' })
+    } else if (type === 'tool_use') {
+      this.open.set(index, {
+        kind: 'tool_use',
+        id: typeof block.id === 'string' ? block.id : '',
+        name: typeof block.name === 'string' ? block.name : '',
+        json: '',
+      })
+    } else {
+      // 未识别的块类型（如 redacted_thinking）：增量忽略，不进最终消息
+      this.open.set(index, { kind: 'ignore' })
+    }
+    return []
+  }
+
+  private blockDelta(p: Record<string, unknown>): ModelEvent[] {
+    const index = this.index(p)
+    const block = this.open.get(index)
+    if (!block) {throw new ProtocolError(`收到未开启块的增量：index ${index}`)}
+    const delta = p.delta as Record<string, unknown> | undefined
+    if (!delta) {return []}
+
+    if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+      if (block.kind !== 'text') {throw new ProtocolError('text_delta 落在非文本块')}
+      block.text += delta.text
+      return [{ type: 'text_delta', text: delta.text }]
+    }
+    if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+      if (block.kind !== 'thinking') {throw new ProtocolError('thinking_delta 落在非思考块')}
+      block.thinking += delta.thinking
+      return [{ type: 'thinking_delta', text: delta.thinking }]
+    }
+    if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+      if (block.kind !== 'thinking') {throw new ProtocolError('signature_delta 落在非思考块')}
+      block.signature += delta.signature
+      return [] // 签名只收集供回传，永不上行
+    }
+    if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+      if (block.kind !== 'tool_use') {throw new ProtocolError('input_json_delta 落在非工具块')}
+      block.json += delta.partial_json
+      return [] // 参数只拼不发：齐了也不能执行
+    }
+    return []
+  }
+
+  private blockStop(p: Record<string, unknown>): ModelEvent[] {
+    const index = this.index(p)
+    const block = this.open.get(index)
+    if (!block) {throw new ProtocolError(`关闭未开启的块：index ${index}`)}
+    this.open.delete(index)
+
+    if (block.kind === 'text') {
+      this.closed.set(index, { type: 'text', text: block.text })
+    } else if (block.kind === 'thinking') {
+      this.closed.set(index, {
+        type: 'thinking',
+        thinking: block.thinking,
+        ...(block.signature !== '' ? { signature: block.signature } : {}),
+      })
+    } else if (block.kind === 'tool_use') {
+      let input: unknown
+      if (block.json === '') {
+        input = {}
+      } else {
+        try {
+          input = JSON.parse(block.json)
+        } catch {
+          throw new ProtocolError(`工具 ${block.name} 的参数不是合法 JSON`)
+        }
+      }
+      this.closed.set(index, { type: 'tool_use', id: block.id, name: block.name, input })
+    }
+    // ignore 块不进最终消息
+    return []
+  }
+
+  private messageDelta(p: Record<string, unknown>): ModelEvent[] {
+    const delta = p.delta as Record<string, unknown> | undefined
+    if (delta && typeof delta.stop_reason === 'string') {
+      this.stopReason = delta.stop_reason
+    }
+    if (p.usage !== undefined) {this.usage = p.usage}
+    return []
+  }
+
+  private messageStop(): ModelEvent[] {
+    if (this.open.size > 0) {
+      throw new ProtocolError('message_stop 时仍有未关闭的块')
+    }
+    if (this.stopReason === undefined) {
+      throw new ProtocolError('缺失 stop_reason')
+    }
+    const content = [...this.closed.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([, block]) => block)
+    const toolUses = content.filter((b): b is Extract<ContentBlock, { type: 'tool_use' }> => b.type === 'tool_use')
+
+    // 结束原因与内容的自洽性：end_turn 不许带工具调用，tool_use 必须至少有一个调用
+    if (this.stopReason === 'end_turn' && toolUses.length > 0) {
+      throw new ProtocolError('stop_reason 为 end_turn 但含工具调用')
+    }
+    if (this.stopReason === 'tool_use' && toolUses.length === 0) {
+      throw new ProtocolError('stop_reason 为 tool_use 但没有工具调用')
+    }
+    const ids = toolUses.map((t) => t.id)
+    if (ids.some((id) => id === '')) {
+      throw new ProtocolError('工具调用缺少 id')
+    }
+    if (new Set(ids).size !== ids.length) {
+      throw new ProtocolError('工具调用 id 重复')
+    }
+
+    const message: AssistantMessage = { role: 'assistant', content }
+    const out: ModelEvent[] = []
+    if (this.usage !== undefined) {out.push({ type: 'usage', usage: this.usage })}
+    out.push({ type: 'finish', stopReason: this.stopReason, message })
+    return out
+  }
+}
 
 /** 从上游错误体（JSON 或纯文本）提取错误消息 */
 async function readErrorMessage(res: Response): Promise<string> {
@@ -34,7 +229,8 @@ async function readErrorMessage(res: Response): Promise<string> {
 
 /**
  * 发起 DeepSeek 流式请求并逐帧归一成 ModelEvent。
- * 正常路径以 finish 结束；三种上游死法各自归一成对应 kind 的 error，且 error 之后不再出事件。
+ * 正常路径以 finish 结束；上游死法归一成 http/network/stream/interrupted，
+ * 内容与协议不自洽归一成 invalid。error 之后不再出事件。
  */
 export async function* streamDeepSeek(
   body: Record<string, unknown>,
@@ -69,31 +265,32 @@ export async function* streamDeepSeek(
   }
 
   const parser = new SseParser()
+  const assembler = new MessageAssembler()
   const reader = upstream.body.getReader()
   let finished = false
-  let usage: unknown
   try {
     for (;;) {
       const { done, value } = await reader.read()
       const frames = done ? [...parser.flush()] : [...parser.feed(value)]
       for (const frame of frames) {
-        const event = translateFrame(frame.event, frame.data)
-        if (!event) {continue}
-        if (event.type === 'error') {
+        let events: ModelEvent[]
+        try {
+          events = assembler.feed(frame.event, frame.data)
+        } catch (err) {
+          if (err instanceof ProtocolError) {
+            yield { type: 'error', kind: 'invalid', message: err.message }
+            return
+          }
+          throw err
+        }
+        for (const event of events) {
           yield event
-          return
+          if (event.type === 'error') {return}
+          if (event.type === 'finish') {
+            finished = true
+            return
+          }
         }
-        if (event.type === 'usage') {
-          usage = event.usage
-          continue // usage 暂存，finish 前统一发（累计语义）
-        }
-        if (event.type === 'finish') {
-          finished = true
-          if (usage !== undefined) {yield { type: 'usage', usage }}
-          yield { type: 'finish' }
-          return
-        }
-        yield event
       }
       if (done) {break}
     }
@@ -115,55 +312,7 @@ export async function* streamDeepSeek(
   }
 
   if (!finished) {
-    // 没收到 message_stop 流就没了：不完整
+    // 没收到 message_stop 流就没了：不完整——哪怕工具参数已经收齐
     yield { type: 'error', kind: 'interrupted', message: '流在 finish 之前结束' }
-  }
-}
-
-type Delta = { type: string; text?: string; thinking?: string }
-
-/** 单帧翻译；返回 null 表示该帧不进 ModelEvent（ping/保活/签名/其他未订阅事件） */
-function translateFrame(event: string | null, data: string): ModelEvent | null {
-  let payload: unknown
-  try {
-    payload = JSON.parse(data)
-  } catch {
-    return null
-  }
-  if (typeof payload !== 'object' || payload === null) {return null}
-  const p = payload as Record<string, unknown>
-
-  // 无名 error data 帧（上游超时形态）：data 里直接是 error 对象
-  if (event === null && typeof p.error === 'object' && p.error !== null) {
-    const message = (p.error as { message?: unknown }).message
-    return {
-      type: 'error',
-      kind: 'stream',
-      message: typeof message === 'string' ? message : data,
-    }
-  }
-
-  switch (event) {
-    case 'content_block_delta': {
-      const delta = p.delta as Delta | undefined
-      if (!delta) {return null}
-      if (delta.type === 'text_delta' && typeof delta.text === 'string') {
-        return { type: 'text_delta', text: delta.text }
-      }
-      if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
-        return { type: 'thinking_delta', text: delta.thinking }
-      }
-      // signature_delta / input_json_delta 等：不进 ModelEvent
-      return null
-    }
-    case 'message_delta': {
-      const usage = (p as { usage?: unknown }).usage
-      return usage !== undefined ? { type: 'usage', usage } : null
-    }
-    case 'message_stop':
-      return { type: 'finish' }
-    default:
-      // message_start / content_block_start/stop / ping 及其他：不进 ModelEvent
-      return null
   }
 }

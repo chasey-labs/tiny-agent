@@ -10,13 +10,15 @@
     "./providers/types": "./src/providers/types.ts"
   },
   "scripts": {
-    "type": "tsc -p tsconfig.json"
+    "type": "tsc -p tsconfig.json",
+    "test": "vitest run"
   },
   "dependencies": {
     "@tiny-agent/shared": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "~22.20.8",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "vitest": "^5.1.2"
   }
 }
