@@ -8,7 +8,7 @@
     {"id": "check", "kind": "diamond", "x": 226, "y": 14, "w": 188, "h": 114, "tint": "amber", "title": "检查回复", "body": "内容与结束原因"},
     {"id": "answer", "kind": "card", "x": 458, "y": 34, "w": 164, "h": 74, "tint": "blue", "title": "答案完整", "body": "先保存答案，再发 done"},
     {"id": "tool", "kind": "card", "x": 238, "y": 204, "w": 164, "h": 74, "tint": "amber", "title": "执行 web_fetch", "body": "校验通过，先写开始记录"},
-    {"id": "results", "kind": "card", "x": 18, "y": 204, "w": 164, "h": 74, "tint": "amber", "title": "保存抓取结果", "body": "与原调用按编号配对"},
+    {"id": "results", "kind": "card", "x": 18, "y": 204, "w": 164, "h": 74, "tint": "amber", "title": "先限长，再保存", "body": "截断标记也交给模型"},
     {"id": "stop", "kind": "card", "x": 458, "y": 204, "w": 164, "h": 74, "tint": "red", "title": "回复不完整或有误", "body": "停止本轮，不执行工具"}
   ],
   "edges": [
