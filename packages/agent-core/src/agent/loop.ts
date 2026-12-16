@@ -2,6 +2,20 @@
 // 一步 = 一次模型请求 + 它引发的工具调用；一轮 = 用户输入到 done 全程。
 // model-visible ⟺ logged：发给模型的一切（含校验失败的回传）必须能从日志重建。
 // 本文件（乃至整个 agent/ 目录）不许出现任何 provider 名：归一化方向的机械检验。
+//
+// ── 文件结构导览 ────────────────────────────────────────────────
+// LoopTool 类型        工具的三位一体契约（schema/validate/execute），
+//                      本体实现在 tools/ 目录，这里只面向接口驱动
+// runLoop              一轮的驱动循环（本文件主体）：
+//                        每步 = 发请求（注入工具 schema）→ 翻译模型事件流
+//                        → 按 stopReason 裁决 → tool_use 则 executeBatch
+//                        执行 → tool_result 回传 → 下一步
+// executeBatch         工具批执行器（文件底部）：整批校验全有或全无，
+//                      通过后逐项串行执行；两种失败语义对比见函数注释
+// ────────────────────────────────────────────────────────────────
+// 注意：loop 不「决定」调不调工具——决策权在模型。loop 的职责是
+// 把工具的存在告知模型（schema 注入）、诚实执行模型的调用请求、
+// 把结果原样回传。这是 agent 与 chatbot 的分界线。
 import type { AgentEvent } from '@tiny-agent/shared'
 import type { ContentBlock, ModelEvent } from '../providers/types.js'
 import { isValidId } from '../session/events.js'
@@ -10,12 +24,20 @@ import { createMemoryLog, type SessionLog } from '../session/memory.js'
 export type ToolCall = { id: string; name: string; input: unknown }
 export type ToolResult = { content: string; isError?: boolean }
 
-/** 工具的三位一体：给模型的声明、整批校验、执行。注册表等第二个工具出现再抽 */
+/**
+ * 工具的三位一体契约：schema（告诉模型「有我、怎么调我」）、
+ * validate（执行前的参数把关）、execute（真正干活）。
+ * 三者必须同源——schema 承诺的参数形态就是 validate 验收的、execute 消费的。
+ * 工具本体在 tools/ 目录实现（如 web-fetch.ts），由壳（server/CLI）注册注入；
+ * 注册表抽象等第二个工具出现再抽（现在抽是投机）。
+ */
 export type LoopTool = {
   name: string
+  /** 发给模型的工具声明（provider 协议的工具格式由适配层转换，这里存原始形态） */
   schema: unknown
-  /** 返回 null 表示参数有效，否则为原因（回传给模型） */
+  /** 执行前校验参数：返回 null 表示有效，否则为原因——原因会回传给模型让它自我修正 */
   validate: (input: unknown) => string | null
+  /** 真正执行。抛异常不外泄：loop 捕获后归一为工具失败结果回传（取消除外） */
   execute: (call: ToolCall) => Promise<ToolResult>
 }
 
@@ -129,6 +151,8 @@ export async function* runLoop({
       options,
     })
 
+    // 工具在这里「进入」模型的世界：schema 随每次请求上行，
+    // 模型据此决定是否发起 tool_use。messages 每步都在变（工具结果追加），所以逐步重建
     const body = { ...request, messages, tools: schemas }
     const stepStart = performance.now()
     let firstTextMs: number | null = null
@@ -136,6 +160,10 @@ export async function* runLoop({
     let stepUsage: unknown
     let failed = false
 
+    // ── 阶段一：消费本步模型事件流 ──
+    // 文本/思考增量实时透传给 UI（不攒批——滴速是产品价值）；
+    // usage 只记最后一次（步内累计语义）；finish 到来即步终。
+    // 注意此时还不能执行任何工具：参数流式分片，finish 之前不完整
     for await (const event of callModel(body)) {
       switch (event.type) {
         case 'text_delta':
@@ -194,6 +222,9 @@ export async function* runLoop({
       usageMissing = true
     }
 
+    // ── 阶段二：按 stopReason 裁决这一步怎么收官 ──
+    // end_turn=任务完成发 done；tool_use=进入工具执行（下面）；
+    // max_tokens/refusal/未知=明确失败。「模型结束 ≠ 任务完成」是这里的核心戒律
     const stopReason = finish.stopReason
     if (stopReason === 'end_turn') {
       theLog.append({
@@ -225,7 +256,8 @@ export async function* runLoop({
       return
     }
 
-    // finish(tool_use)：步数已尽则不执行该批
+    // ── 走到这里 stopReason === 'tool_use'：模型请求调工具，闭环的咽喉 ──
+    // 步数已尽则不执行该批（防止无限循环烧钱），明确报错收官
     if (step === maxSteps) {
       const message = `一轮内模型请求达到上限（${maxSteps} 次）`
       failTurn('step_limit', message)
@@ -233,8 +265,11 @@ export async function* runLoop({
       return
     }
 
+    // 从完整助手消息中提取本批调用（tool_use.id 即 callId，与结果配对全靠它）
     const calls = finish.message.content.filter((b): b is ToolUseBlock => b.type === 'tool_use')
     const results = yield* executeBatch(calls, tools, signal, { log: theLog, sessionId: sid, turnId: tid, stepId: step })
+    // 闭环合拢：助手消息原样入史（含思考签名，协议要求），
+    // 工具结果按调用顺序以 user 角色的 tool_result 块回传——模型下一步据此继续
     messages.push(finish.message, { role: 'user', content: results })
     if (signal?.aborted) {return} // 取消不收尾为成功或失败——B3 会完善中断记录
   }
@@ -267,6 +302,10 @@ async function* executeBatch(
   ctx: BatchContext
 ): AsyncGenerator<AgentEvent, ToolResultBlock[], void> {
   const { log, sessionId, turnId, stepId } = ctx
+
+  // ── 第一道工序：整批校验（全有或全无）──
+  // 逐项过 validate，但任一失败则整批不执行——执行一半回传一半会让模型
+  // 难以分辨哪些副作用真实发生过。失败原因回传，模型下一步可自我修正
   const reasons = calls.map((call) => {
     const tool = tools.find((t) => t.name === call.name)
     if (!tool) {return `未知工具：${call.name}`}
@@ -292,6 +331,10 @@ async function* executeBatch(
     })
   }
 
+  // ── 第二道工序：逐项串行执行（resilient）──
+  // 与校验相反：单项失败不阻止后续项——每项调用是独立请求，模型要知道
+  // 每一项的真实结局。串行而非并行：v1 工具少且有副作用，保序执行让
+  // 事件日志与现实严格一致；并行是 D 组性能票的事
   const results: ToolResultBlock[] = []
   for (const call of calls) {
     const tool = tools.find((t) => t.name === call.name)
