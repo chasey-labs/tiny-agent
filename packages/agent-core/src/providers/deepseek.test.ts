@@ -1,7 +1,7 @@
 // deepseek.test.ts - 适配层行为测试：假 SSE 流 → ModelEvent
 // 样本帧结构按真实抓取对齐（content_block 按 index 开闭、stop_reason 在 message_delta.delta）
 import { describe, expect, it } from 'vitest'
-import { streamDeepSeek } from './deepseek.js'
+import { DEEPSEEK_MODELS, streamDeepSeek } from './deepseek.js'
 import type { ModelEvent } from './types.js'
 
 const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
@@ -27,7 +27,10 @@ const toolBlock = (index: number, id: string, name: string) =>
 async function collect(frames: string[]): Promise<ModelEvent[]> {
   const fetchImpl = async () => new Response(new TextEncoder().encode(frames.join('')), { status: 200 })
   const out: ModelEvent[] = []
-  for await (const event of streamDeepSeek({ model: 'x', messages: [] }, { apiKey: 'sk-test', fetchImpl })) {
+  for await (const event of streamDeepSeek(
+    { model: 'x', messages: [], tools: [], options: {} },
+    { apiKey: 'sk-test', fetchImpl }
+  )) {
     out.push(event)
   }
   return out
@@ -222,5 +225,99 @@ describe('streamDeepSeek 不完整流', () => {
     const last = events[events.length - 1]
     expect(last).toMatchObject({ type: 'error', kind: 'interrupted' })
     expect(events.some((e) => e.type === 'finish')).toBe(false)
+  })
+})
+
+describe('streamDeepSeek context_limit 归一与协议转换', () => {
+  it('上游明确说 prompt too long → kind=context_limit（HTTP 400 也一样归）', async () => {
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'prompt is too long: 200000 tokens > 128000 maximum' } }), {
+        status: 400,
+      })
+    const out: ModelEvent[] = []
+    for await (const event of streamDeepSeek(
+      { model: 'x', messages: [], tools: [], options: {} },
+      { apiKey: 'sk-test', fetchImpl }
+    )) {
+      out.push(event)
+    }
+    expect(out[0]).toMatchObject({ type: 'error', kind: 'context_limit', status: 400 })
+  })
+
+  it('同为 400 的普通参数错误 → 仍是 http，不误报 context_limit', async () => {
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'max_tokens must be positive' } }), {
+        status: 400,
+      })
+    const out: ModelEvent[] = []
+    for await (const event of streamDeepSeek(
+      { model: 'x', messages: [], tools: [], options: {} },
+      { apiKey: 'sk-test', fetchImpl }
+    )) {
+      out.push(event)
+    }
+    expect(out[0]).toMatchObject({ type: 'error', kind: 'http', status: 400 })
+  })
+
+  it('协议转换：options 展开、stream 强制 true、system/tools 摆位，不增删内容', async () => {
+    let captured = ''
+    const fetchImpl = async (_url: unknown, init?: { body?: unknown }) => {
+      captured = String(init?.body ?? '')
+      return new Response(new TextEncoder().encode('event: message_stop\ndata: {}\n\n'), { status: 200 })
+    }
+    const messages = [{ role: 'user' as const, content: '你好' }]
+    for await (const _ of streamDeepSeek(
+      {
+        model: 'deepseek-v4-flash',
+        messages,
+        system: 'sys',
+        tools: [{ name: 'web_fetch' }],
+        options: { max_tokens: 1000, thinking: { type: 'enabled' } },
+      },
+      { apiKey: 'sk-test', fetchImpl }
+    )) {
+      void _
+    }
+    const wire = JSON.parse(captured) as Record<string, unknown>
+    expect(wire).toMatchObject({
+      model: 'deepseek-v4-flash',
+      messages,
+      system: 'sys',
+      tools: [{ name: 'web_fetch' }],
+      max_tokens: 1000,
+      stream: true,
+    })
+  })
+})
+describe('context_limit 检测边界（pi-ai 证据驱动）', () => {
+  const errorResponse = (status: number, message: string) => async () =>
+    new Response(JSON.stringify({ error: { type: 'invalid_request_error', message } }), { status })
+
+  async function firstEvent(fetchImpl: () => Promise<Response>): Promise<ModelEvent | undefined> {
+    const out: ModelEvent[] = []
+    for await (const event of streamDeepSeek(
+      { model: 'x', messages: [], tools: [], options: {} },
+      { apiKey: 'sk-test', fetchImpl }
+    )) {
+      out.push(event)
+    }
+    return out[0]
+  }
+
+  it('HTTP 413 无论消息内容都是 context_limit（字节超限与 token 超窗同族）', async () => {
+    const event = await firstEvent(errorResponse(413, 'Request Entity Too Large'))
+    expect(event).toMatchObject({ type: 'error', kind: 'context_limit', status: 413 })
+  })
+
+  it('限流的「Too many tokens」不误报为超窗（pi 证据：Bedrock 限流同款措辞）', async () => {
+    const event = await firstEvent(errorResponse(429, 'Too many tokens, please wait before trying again'))
+    expect(event).toMatchObject({ type: 'error', kind: 'http' })
+  })
+})
+
+describe('DEEPSEEK_MODELS 模型目录', () => {
+  it('flash 与 pro 都在册，窗口为实测的 1 Mi token', () => {
+    expect(DEEPSEEK_MODELS['deepseek-flash']).toMatchObject({ contextWindow: 1048576, maxOutputTokens: 393216 })
+    expect(DEEPSEEK_MODELS['deepseek-v4-pro']).toMatchObject({ contextWindow: 1048576 })
   })
 })

@@ -15,6 +15,28 @@ export type AssistantMessage = {
   content: ContentBlock[]
 }
 
+/** 用户侧内容块：文本（提问）或工具结果回传 */
+export type UserContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean }
+
+/** 会话消息：user 承载提问与工具结果，assistant 承载模型输出 */
+export type Message = { role: 'user'; content: string | UserContentBlock[] } | AssistantMessage
+
+/**
+ * ModelInput：provider 无关的模型输入，buildContext 的输出、适配器的输入。
+ * 适配器只做协议转换（字段摆位、stream:true 强制），不增删内容——
+ * 「这次模型应该看到什么」全部在组装层决定，适配层没有裁量权。
+ */
+export type ModelInput = {
+  model: string
+  messages: Message[]
+  system?: unknown
+  tools: unknown[]
+  /** model/messages/system/tools 之外的请求选项（max_tokens、thinking 等） */
+  options: Record<string, unknown>
+}
+
 export type ModelEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'thinking_delta'; text: string }
@@ -32,8 +54,8 @@ export type ModelEvent =
     }
   | {
       type: 'error'
-      /** http=流开始前非 200；stream=上游错误帧；interrupted=流不完整；network=上游不可达；invalid=内容或协议不自洽 */
-      kind: 'http' | 'stream' | 'interrupted' | 'network' | 'invalid'
+      /** http=流开始前非 200；stream=上游错误帧；interrupted=流不完整；network=上游不可达；invalid=内容或协议不自洽；context_limit=上游明确报上下文超限 */
+      kind: 'http' | 'stream' | 'interrupted' | 'network' | 'invalid' | 'context_limit'
       message: string
       status?: number
     }
