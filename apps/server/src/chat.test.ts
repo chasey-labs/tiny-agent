@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
 import { runLoop } from '@tiny-agent/agent-core/agent/loop'
-import { streamDeepSeek } from '@tiny-agent/provider/deepseek'
+import { streamDeepSeekAnthropic } from '@tiny-agent/provider/deepseek'
 import { createWebFetchTool } from '@tiny-agent/agent-core/tools/web-fetch'
 import { createApp } from './app.js'
 
@@ -54,7 +54,8 @@ const mockFetchWith = (res: Response) =>
 
 describe('POST /api/chat 流式架构', () => {
   it('完整流：归一化为 AgentEvent 序列，usage 在 done 前，ping/保活/签名被过滤', async () => {
-    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(SSE_OK)) })
+    const app = createApp({ dialect: 'anthropic',
+    getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(SSE_OK)) })
 
     const res = await postChat(app)
 
@@ -71,7 +72,8 @@ describe('POST /api/chat 流式架构', () => {
 
   it('上游请求强制 stream:true，带 x-api-key，消息体其余不变', async () => {
     const upstream = mockFetchWith(sseResponse(SSE_OK))
-    const app = createApp({ getApiKey: () => 'sk-key', fetchImpl: upstream })
+    const app = createApp({ dialect: 'anthropic',
+    getApiKey: () => 'sk-key', fetchImpl: upstream })
 
     await postChat(app)
 
@@ -87,7 +89,8 @@ describe('POST /api/chat 流式架构', () => {
   it('上游非 200：归一成 error(kind=http) 带状态码，且没有 done', async () => {
     const body = JSON.stringify({ error: { message: 'invalid api key' } })
     const app = createApp({
-      getApiKey: () => 'sk-bad',
+      dialect: 'anthropic',
+    getApiKey: () => 'sk-bad',
       fetchImpl: mockFetchWith(new Response(body, { status: 401 })),
     })
 
@@ -102,7 +105,8 @@ describe('POST /api/chat 流式架构', () => {
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"半"}}\n\n',
       'data: {"error":{"message":"upstream timeout"}}\n\n',
     ]
-    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(frames)) })
+    const app = createApp({ dialect: 'anthropic',
+    getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(frames)) })
 
     const events = await readEvents(await postChat(app))
 
@@ -117,7 +121,8 @@ describe('POST /api/chat 流式架构', () => {
       'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"半句"}}\n\n',
     ]
-    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(frames)) })
+    const app = createApp({ dialect: 'anthropic',
+    getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(frames)) })
 
     const events = await readEvents(await postChat(app))
 
@@ -131,7 +136,8 @@ describe('POST /api/chat 流式架构', () => {
     const broken = vi.fn(async () => {
       throw new Error('connect ECONNREFUSED')
     }) as unknown as typeof fetch
-    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: broken })
+    const app = createApp({ dialect: 'anthropic',
+    getApiKey: () => 'sk-test', fetchImpl: broken })
 
     const events = await readEvents(await postChat(app))
 
@@ -161,7 +167,8 @@ describe('POST /api/chat 流式架构', () => {
       })
       return new Response(upstreamBody, { status: 200 })
     }) as unknown as typeof fetch
-    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl })
+    const app = createApp({ dialect: 'anthropic',
+    getApiKey: () => 'sk-test', fetchImpl })
 
     const res = await postChat(app)
     if (!res.body) {throw new Error('响应没有 body')}
@@ -187,7 +194,8 @@ describe('POST /api/chat 流式架构', () => {
       },
     })
     const app = createApp({
-      getApiKey: () => 'sk-test',
+      dialect: 'anthropic',
+    getApiKey: () => 'sk-test',
       fetchImpl: mockFetchWith(new Response(upstreamBody, { status: 200 })),
     })
 
@@ -203,12 +211,13 @@ describe('POST /api/chat 流式架构', () => {
     const direct: AgentEvent[] = []
     const gen = runLoop({
       request: VALID_BODY,
-      callModel: (body) => streamDeepSeek(body, directDeps),
+      callModel: (body) => streamDeepSeekAnthropic(body, directDeps),
       tools: [createWebFetchTool(directDeps)],
     })
     for await (const event of gen) {direct.push(event)}
 
-    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(SSE_OK)) })
+    const app = createApp({ dialect: 'anthropic',
+    getApiKey: () => 'sk-test', fetchImpl: mockFetchWith(sseResponse(SSE_OK)) })
     const viaHttp = await readEvents(await postChat(app))
 
     expect(direct.length).toBeGreaterThan(0)
@@ -230,7 +239,8 @@ describe('POST /api/chat 流式架构', () => {
       },
     })
     const app = createApp({
-      getApiKey: () => 'sk-test',
+      dialect: 'anthropic',
+    getApiKey: () => 'sk-test',
       fetchImpl: mockFetchWith(new Response(upstreamBody, { status: 200 })),
     })
 
@@ -257,14 +267,16 @@ describe('POST /api/chat 流式架构', () => {
 
   it('请求体校验：缺 model/messages 400，非 JSON 400，未配置 Key 503', async () => {
     const upstream = mockFetchWith(sseResponse(SSE_OK))
-    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: upstream })
+    const app = createApp({ dialect: 'anthropic',
+    getApiKey: () => 'sk-test', fetchImpl: upstream })
 
     for (const bad of [{}, { model: 'x' }, { messages: [] }]) {
       expect((await postChat(app, bad)).status).toBe(400)
     }
     expect(upstream).not.toHaveBeenCalled()
 
-    const noKey = createApp({ getApiKey: () => undefined, fetchImpl: upstream })
+    const noKey = createApp({ dialect: 'anthropic',
+    getApiKey: () => undefined, fetchImpl: upstream })
     expect((await postChat(noKey)).status).toBe(503)
   })
 })
@@ -310,7 +322,8 @@ describe('POST /api/chat 工具闭环（tracer bullet）', () => {
       throw new Error(`未预期的请求：${u}`)
     }) as unknown as typeof fetch & ReturnType<typeof vi.fn>
 
-    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: smartFetch })
+    const app = createApp({ dialect: 'anthropic',
+    getApiKey: () => 'sk-test', fetchImpl: smartFetch })
     const events = await readEvents(await postChat(app))
 
     expect(modelCalls).toHaveLength(2)
@@ -371,4 +384,29 @@ describe('库壳分离机械检验', () => {
       expect(src).not.toMatch(/@tiny-agent\/provider\/(?!types)\w/)
     }
   })
+  it('方言缺省为 openai：缺省配置下 openai 帧格式走通（选择逻辑的可执行证据）', async () => {
+    // openai 方言帧形态：data-only、delta 增量、finish 同帧 usage、[DONE] 终界
+    const openAiFrames = [
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '你好' }, finish_reason: null }], usage: null })}\n\n`,
+      `data: ${JSON.stringify({
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+      })}\n\n`,
+      'data: [DONE]\n\n',
+    ]
+    let capturedBody = ''
+    const upstream = vi.fn(async (_url: unknown, init?: { body?: unknown; headers?: unknown }) => {
+      capturedBody = String(init?.body ?? '')
+      return sseResponse(openAiFrames)
+    }) as unknown as typeof fetch
+    const app = createApp({ getApiKey: () => 'sk-test', fetchImpl: upstream })
+
+    const events = await readEvents(await postChat(app))
+
+    // 文本流出 + done 收尾；且请求体是 openai wire（stream_options 是 openai 方言独有）
+    expect(events.some((e) => e.type === 'text' && e.text === '你好')).toBe(true)
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+    expect(capturedBody).toContain('stream_options')
+  })
 })
+

@@ -13,10 +13,11 @@ describe('loadConfig', () => {
     }
   })
 
-  it('Key 正常时返回配置，PORT 缺省用 8100', () => {
+  it('Key 正常时返回配置，PORT 缺省用 8100，方言缺省 openai（原生协议）', () => {
     expect(loadConfig({ DEEPSEEK_API_KEY: 'sk-test' })).toEqual({
       apiKey: 'sk-test',
       port: 8100,
+      dialect: 'openai',
     })
   })
 
@@ -27,6 +28,17 @@ describe('loadConfig', () => {
   it('PORT 非法时抛 ConfigError', () => {
     for (const bad of ['abc', '0', '-1', '65536', '1.5']) {
       expect(() => loadConfig({ DEEPSEEK_API_KEY: 'sk-test', PORT: bad })).toThrowError(ConfigError)
+    }
+  })
+
+  it('DEEPSEEK_DIALECT 两个合法值都接受，选择是部署行为', () => {
+    expect(loadConfig({ DEEPSEEK_API_KEY: 'sk-test', DEEPSEEK_DIALECT: 'openai' }).dialect).toBe('openai')
+    expect(loadConfig({ DEEPSEEK_API_KEY: 'sk-test', DEEPSEEK_DIALECT: 'anthropic' }).dialect).toBe('anthropic')
+  })
+
+  it('DEEPSEEK_DIALECT 非法值抛 ConfigError——不说方言名以外的词', () => {
+    for (const bad of ['openAi', 'OPENAI', 'gpt', '']) {
+      expect(() => loadConfig({ DEEPSEEK_API_KEY: 'sk-test', DEEPSEEK_DIALECT: bad })).toThrowError(ConfigError)
     }
   })
 })

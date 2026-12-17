@@ -1,8 +1,10 @@
 // deepseek.test.ts - 适配层行为测试：假 SSE 流 → ModelEvent
 // 样本帧结构按真实抓取对齐（content_block 按 index 开闭、stop_reason 在 message_delta.delta）
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { DEEPSEEK_MODELS, streamDeepSeek } from './deepseek.js'
-import type { ModelEvent } from './types.js'
+import { DEEPSEEK_MODELS, streamDeepSeekAnthropic } from './deepseek.js'
+import type { ModelEvent } from '../types.js'
 
 const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 const blockStart = (index: number, block: unknown) =>
@@ -27,7 +29,7 @@ const toolBlock = (index: number, id: string, name: string) =>
 async function collect(frames: string[]): Promise<ModelEvent[]> {
   const fetchImpl = async () => new Response(new TextEncoder().encode(frames.join('')), { status: 200 })
   const out: ModelEvent[] = []
-  for await (const event of streamDeepSeek(
+  for await (const event of streamDeepSeekAnthropic(
     { model: 'x', messages: [], tools: [], options: {} },
     { apiKey: 'sk-test', fetchImpl }
   )) {
@@ -38,7 +40,7 @@ async function collect(frames: string[]): Promise<ModelEvent[]> {
 
 const USAGE = { input_tokens: 10, output_tokens: 20 }
 
-describe('streamDeepSeek 块拼装与终界', () => {
+describe('streamDeepSeekAnthropic 块拼装与终界', () => {
   it('end_turn 正常流：finish 带完整消息，usage 在 finish 前', async () => {
     const events = await collect([
       thinkingBlock(0),
@@ -140,7 +142,7 @@ describe('streamDeepSeek 块拼装与终界', () => {
   })
 })
 
-describe('streamDeepSeek 不自洽归一为 invalid，都不产出 finish', () => {
+describe('streamDeepSeekAnthropic 不自洽归一为 invalid，都不产出 finish', () => {
   const expectInvalid = async (frames: string[], match: RegExp) => {
     const events = await collect(frames)
     const last = events[events.length - 1]
@@ -213,7 +215,7 @@ describe('streamDeepSeek 不自洽归一为 invalid，都不产出 finish', () =
   })
 })
 
-describe('streamDeepSeek 不完整流', () => {
+describe('streamDeepSeekAnthropic 不完整流', () => {
   it('工具参数已收齐但缺 message_stop：按中断，不产出 finish', async () => {
     const events = await collect([
       toolBlock(0, 'call_A', 'web_fetch'),
@@ -228,14 +230,14 @@ describe('streamDeepSeek 不完整流', () => {
   })
 })
 
-describe('streamDeepSeek context_limit 归一与协议转换', () => {
+describe('streamDeepSeekAnthropic context_limit 归一与协议转换', () => {
   it('上游明确说 prompt too long → kind=context_limit（HTTP 400 也一样归）', async () => {
     const fetchImpl = async () =>
       new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'prompt is too long: 200000 tokens > 128000 maximum' } }), {
         status: 400,
       })
     const out: ModelEvent[] = []
-    for await (const event of streamDeepSeek(
+    for await (const event of streamDeepSeekAnthropic(
       { model: 'x', messages: [], tools: [], options: {} },
       { apiKey: 'sk-test', fetchImpl }
     )) {
@@ -250,7 +252,7 @@ describe('streamDeepSeek context_limit 归一与协议转换', () => {
         status: 400,
       })
     const out: ModelEvent[] = []
-    for await (const event of streamDeepSeek(
+    for await (const event of streamDeepSeekAnthropic(
       { model: 'x', messages: [], tools: [], options: {} },
       { apiKey: 'sk-test', fetchImpl }
     )) {
@@ -266,7 +268,7 @@ describe('streamDeepSeek context_limit 归一与协议转换', () => {
       return new Response(new TextEncoder().encode('event: message_stop\ndata: {}\n\n'), { status: 200 })
     }
     const messages = [{ role: 'user' as const, content: '你好' }]
-    for await (const _ of streamDeepSeek(
+    for await (const _ of streamDeepSeekAnthropic(
       {
         model: 'deepseek-v4-flash',
         messages,
@@ -295,7 +297,7 @@ describe('context_limit 检测边界（pi-ai 证据驱动）', () => {
 
   async function firstEvent(fetchImpl: () => Promise<Response>): Promise<ModelEvent | undefined> {
     const out: ModelEvent[] = []
-    for await (const event of streamDeepSeek(
+    for await (const event of streamDeepSeekAnthropic(
       { model: 'x', messages: [], tools: [], options: {} },
       { apiKey: 'sk-test', fetchImpl }
     )) {
@@ -319,5 +321,26 @@ describe('DEEPSEEK_MODELS 模型目录', () => {
   it('flash 与 pro 都在册，窗口为实测的 1 Mi token', () => {
     expect(DEEPSEEK_MODELS['deepseek-flash']).toMatchObject({ contextWindow: 1048576, maxOutputTokens: 393216 })
     expect(DEEPSEEK_MODELS['deepseek-v4-pro']).toMatchObject({ contextWindow: 1048576 })
+  })
+})
+describe('方言/厂商分层机械检验', () => {
+  it('api/ 目录（方言层）不出现任何厂商名', () => {
+    const apiDir = join(import.meta.dirname, '..', 'api')
+    const files = readdirSync(apiDir, { recursive: true, encoding: 'utf8' }).filter(
+      (f) => f.endsWith('.ts') && !f.endsWith('.test.ts')
+    )
+    expect(files.length).toBeGreaterThan(0)
+    for (const file of files) {
+      const src = readFileSync(join(apiDir, file), 'utf8').toLowerCase()
+      expect(src).not.toContain('deepseek')
+    }
+  })
+
+  it('厂商层 slim：deepseek.ts 不认识 SSE/块拼装等协议词汇', () => {
+    const src = readFileSync(join(import.meta.dirname, 'deepseek.ts'), 'utf8')
+    // 协议解析的证据词汇出现在厂商层即分层泄漏
+    for (const word of ['SseParser', 'MessageAssembler', 'content_block', 'stop_reason', 'input_json_delta']) {
+      expect(src).not.toContain(word)
+    }
   })
 })

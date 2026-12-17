@@ -1,7 +1,12 @@
 // config.ts - 启动配置：从环境变量读 Key 和端口，缺配置时给出清楚报错
+
+/** 模型方言：DeepSeek 两种都支持且平等（见 provider 层注释），这里是部署选择 */
+export type Dialect = 'anthropic' | 'openai'
+
 export type ServerConfig = {
   apiKey: string
   port: number
+  dialect: Dialect
 }
 
 export class ConfigError extends Error {
@@ -29,5 +34,13 @@ export function loadConfig(env: Record<string, string | undefined>): ServerConfi
     throw new ConfigError(`PORT 必须是 1-65535 的整数，当前值: ${rawPort}`)
   }
 
-  return { apiKey, port }
+  // 方言缺省 openai：它是 DeepSeek 的原生协议（anthropic 端点是后加的兼容层）。
+  // anthropic 路径仍可通过 DEEPSEEK_DIALECT=anthropic 选择——签名回传/
+  // 缓存纪律的验证资产在那条链路上，不会被淘汰
+  const rawDialect = env.DEEPSEEK_DIALECT ?? 'openai'
+  if (rawDialect !== 'anthropic' && rawDialect !== 'openai') {
+    throw new ConfigError(`DEEPSEEK_DIALECT 必须是 anthropic 或 openai，当前值: ${rawDialect}`)
+  }
+
+  return { apiKey, port, dialect: rawDialect }
 }
