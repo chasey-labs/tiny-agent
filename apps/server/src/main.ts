@@ -21,7 +21,7 @@ const { port } = config
 
 console.log(`Server is running on http://${hostname}:${port}`)
 
-const app = createApp({ getApiKey: () => config.apiKey })
+const app = createApp({ getApiKey: () => config.apiKey, dialect: config.dialect })
 
 serve({ fetch: app.fetch, hostname, port }, (info) => {
   console.log(`Server listening on http://localhost:${info.port}`)

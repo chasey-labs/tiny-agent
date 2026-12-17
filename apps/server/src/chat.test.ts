@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
 import { runLoop } from '@tiny-agent/agent-core/agent/loop'
-import { streamDeepSeek } from '@tiny-agent/provider/deepseek'
+import { streamDeepSeekAnthropic } from '@tiny-agent/provider/deepseek'
 import { createWebFetchTool } from '@tiny-agent/agent-core/tools/web-fetch'
 import { createApp } from './app.js'
 
@@ -203,7 +203,7 @@ describe('POST /api/chat 流式架构', () => {
     const direct: AgentEvent[] = []
     const gen = runLoop({
       request: VALID_BODY,
-      callModel: (body) => streamDeepSeek(body, directDeps),
+      callModel: (body) => streamDeepSeekAnthropic(body, directDeps),
       tools: [createWebFetchTool(directDeps)],
     })
     for await (const event of gen) {direct.push(event)}

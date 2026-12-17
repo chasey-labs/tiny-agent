@@ -42,12 +42,17 @@ export const DEEPSEEK_MODELS: Record<string, DeepSeekModelInfo> = {
   'deepseek-v4-pro': { contextWindow: 1_048_576, maxOutputTokens: 393_216 },
 }
 
+// ── 方言的平等公民性 ─────────────────────────────────────────────
+// DeepSeek 官方同时提供两种方言端点，没有谁是「默认」：
+// 论血统 OpenAI 兼容端点才是原生 API（anthropic 端点是后加的兼容层），
+// 论能力两者在 thinking/工具/缓存上等价。用哪个是部署配置决策（上层
+// config 选择），本层只保证两种都真实可用、命名对称不暗示优先级。
+
 /**
- * DeepSeek 流式调用：厂商事实装配 + 方言层委托。
- * DeepSeek 说 anthropic messages 方言（官方兼容端点），
+ * DeepSeek 流式调用（anthropic messages 方言）：厂商事实装配 + 方言层委托。
  * 本函数的全部工作是拼 endpoint——URL 路径与 x-api-key 鉴权是仅有的厂商知识。
  */
-export async function* streamDeepSeek(
+export async function* streamDeepSeekAnthropic(
   input: ModelInput,
   { apiKey, upstreamOrigin = DEFAULT_UPSTREAM, fetchImpl, signal }: DeepSeekDeps
 ): AsyncGenerator<ModelEvent, void, void> {
@@ -62,12 +67,10 @@ export async function* streamDeepSeek(
 }
 
 /**
- * DeepSeek 流式调用（OpenAI 方言）。
- * 官方同时提供两种方言的端点，厂商知识的差异全部体现在这里：
+ * DeepSeek 流式调用（OpenAI chat completions 方言）。
+ * 两种方言的厂商知识差异全部体现在这两个函数里：
  *   anthropic 方言：/anthropic/v1/messages + x-api-key
  *   OpenAI 方言：  /chat/completions + Bearer（实测 2026-01）
- * 与 anthropic 方言的选择是部署决策——功能等价时优先哪个留给上层，
- * 本层只保证两种都真实可用。
  */
 export async function* streamDeepSeekOpenAi(
   input: ModelInput,
