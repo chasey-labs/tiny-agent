@@ -1,8 +1,10 @@
 // deepseek.test.ts - 适配层行为测试：假 SSE 流 → ModelEvent
 // 样本帧结构按真实抓取对齐（content_block 按 index 开闭、stop_reason 在 message_delta.delta）
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { DEEPSEEK_MODELS, streamDeepSeek } from './deepseek.js'
-import type { ModelEvent } from './types.js'
+import type { ModelEvent } from '../types.js'
 
 const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 const blockStart = (index: number, block: unknown) =>
@@ -319,5 +321,26 @@ describe('DEEPSEEK_MODELS 模型目录', () => {
   it('flash 与 pro 都在册，窗口为实测的 1 Mi token', () => {
     expect(DEEPSEEK_MODELS['deepseek-flash']).toMatchObject({ contextWindow: 1048576, maxOutputTokens: 393216 })
     expect(DEEPSEEK_MODELS['deepseek-v4-pro']).toMatchObject({ contextWindow: 1048576 })
+  })
+})
+describe('方言/厂商分层机械检验', () => {
+  it('api/ 目录（方言层）不出现任何厂商名', () => {
+    const apiDir = join(import.meta.dirname, '..', 'api')
+    const files = readdirSync(apiDir, { recursive: true, encoding: 'utf8' }).filter(
+      (f) => f.endsWith('.ts') && !f.endsWith('.test.ts')
+    )
+    expect(files.length).toBeGreaterThan(0)
+    for (const file of files) {
+      const src = readFileSync(join(apiDir, file), 'utf8').toLowerCase()
+      expect(src).not.toContain('deepseek')
+    }
+  })
+
+  it('厂商层 slim：deepseek.ts 不认识 SSE/块拼装等协议词汇', () => {
+    const src = readFileSync(join(import.meta.dirname, 'deepseek.ts'), 'utf8')
+    // 协议解析的证据词汇出现在厂商层即分层泄漏
+    for (const word of ['SseParser', 'MessageAssembler', 'content_block', 'stop_reason', 'input_json_delta']) {
+      expect(src).not.toContain(word)
+    }
   })
 })

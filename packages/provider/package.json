@@ -6,7 +6,7 @@
   "type": "module",
   "exports": {
     "./types": "./src/types.ts",
-    "./deepseek": "./src/deepseek.ts"
+    "./deepseek": "./src/providers/deepseek.ts"
   },
   "scripts": {
     "type": "tsc -p tsconfig.json",
