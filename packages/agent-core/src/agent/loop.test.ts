@@ -303,3 +303,81 @@ describe('runLoop 工具异常', () => {
     expect(events.filter((e) => e.type === 'done')).toHaveLength(1)
   })
 })
+
+describe('runLoop 会话落账', () => {
+  const S1 = '11111111-1111-4111-8111-111111111111'
+  const T1 = '22222222-2222-4222-8222-222222222222'
+
+  it('事件序列：turn/start → step/start → assistant/message → tool/* → step2 → turn/end', async () => {
+    const { createMemoryLog } = await import('../session/memory.js')
+    const log = createMemoryLog()
+    const { callModel } = modelScript([
+      [
+        { type: 'usage', usage: { output_tokens: 5 } },
+        finishWith('tool_use', [toolUse('C1', 'https://a.example')]),
+      ],
+      endTurn('答完'),
+    ])
+    await collect(runLoop({ request: REQUEST, callModel, tools: [fakeTool()], sessionId: S1, turnId: T1, log }))
+
+    const types = log.events.map((e) => e.type)
+    expect(types).toEqual([
+      'turn/start',
+      'step/start',
+      'assistant/message',
+      'tool/start',
+      'tool/result',
+      'step/start',
+      'assistant/message',
+      'turn/end',
+    ])
+    // seq 连续从 1 开始；ts 是 UTC ISO
+    expect(log.events.map((e) => e.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    expect(log.events[0]?.ts).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+    // step/start 的截止序号在请求前固定：step1 为 turn/start 之后
+    const step1 = log.events.find((e) => e.type === 'step/start' && e.stepId === 1)
+    expect(step1).toMatchObject({ historyCutoffSeq: 1 })
+    // turn/end 的答案与完成状态同属一条记录
+    expect(log.events[log.events.length - 1]).toMatchObject({ type: 'turn/end', status: 'completed', answer: '答完' })
+  })
+
+  it('整批校验失败：tool/result 落账但无 tool/start，回传文本与日志一致', async () => {
+    const { createMemoryLog } = await import('../session/memory.js')
+    const log = createMemoryLog()
+    const { callModel, requests } = modelScript([
+      [finishWith('tool_use', [toolUse('C2', 'bad')])],
+      endTurn('换个网址'),
+    ])
+    const tool = fakeTool({ validate: () => 'url 无效' })
+    await collect(runLoop({ request: REQUEST, callModel, tools: [tool], sessionId: S1, turnId: T1, log }))
+
+    expect(log.events.some((e) => e.type === 'tool/start')).toBe(false)
+    const result = log.events.find((e) => e.type === 'tool/result')
+    expect(result).toMatchObject({ callId: 'C2', content: 'url 无效', isError: true, durationMs: 0 })
+    // 落账文本 == 实际回传给模型的文本（model-visible ⟺ logged）
+    const msgs = requests[1]?.messages as unknown[]
+    const sent = (msgs[2] as { content: { content: string }[] }).content[0]?.content
+    expect(sent).toBe((result as { content: string }).content)
+  })
+
+  it('非法 sessionId/turnId：明确报错，不发 done、不落账', async () => {
+    const { createMemoryLog } = await import('../session/memory.js')
+    const log = createMemoryLog()
+    const { callModel } = modelScript([endTurn('好')])
+    const events = await collect(
+      runLoop({ request: REQUEST, callModel, tools: [fakeTool()], sessionId: 'not-a-uuid', turnId: T1, log })
+    )
+    expect(events[0]).toMatchObject({ type: 'error', kind: 'invalid' })
+    expect(events.some((e) => e.type === 'done')).toBe(false)
+    expect(log.events).toHaveLength(0)
+  })
+
+  it('缺省编号时核心自配：合法 UUID v4，事件照常落账', async () => {
+    const { createMemoryLog } = await import('../session/memory.js')
+    const log = createMemoryLog()
+    const { callModel } = modelScript([endTurn('好')])
+    await collect(runLoop({ request: REQUEST, callModel, tools: [fakeTool()], log }))
+    const start = log.events.find((e) => e.type === 'turn/start')
+    expect(start?.sessionId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  })
+})

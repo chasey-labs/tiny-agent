@@ -1,0 +1,78 @@
+// session/events.ts - 会话事件：唯一真相源的类型定义
+// 只追加、按 seq 有序。模型可见 ⟺ 已记录：发给模型的一切必须能从这里重建（#36 组装器消费）
+// 不存鉴权信息；思考签名只为协议回传保留，投影给 UI 时剥掉
+import type { AssistantMessage } from '../providers/types.js'
+
+type Base = {
+  /** 由日志在追加时分配，从 1 连续递增 */
+  seq: number
+  /** UTC ISO 时间戳 */
+  ts: string
+  sessionId: string
+  turnId: string
+}
+
+/** 本步请求的快照：固定历史截止序号与生效设置，后续变更不影响旧快照 */
+export type StepSnapshot = {
+  /** 本步可见的历史截止 seq：组装时只取 seq <= 此值的事件 */
+  historyCutoffSeq: number
+  model: string
+  system?: unknown
+  dynamicContext?: unknown
+  tools: unknown[]
+  /** model/messages/tools/system 之外的请求选项（max_tokens 等） */
+  options: Record<string, unknown>
+}
+
+export type SessionEvent =
+  | (Base & { type: 'turn/start'; input: string })
+  | (Base & { type: 'step/start'; stepId: number } & StepSnapshot)
+  | (Base & {
+      type: 'assistant/message'
+      stepId: number
+      /** 完整助手消息（含思考签名，供回传） */
+      message: AssistantMessage
+      stopReason: string
+      /** 原始 usage（每步最后一份）；跨步合计与输入合并是投影的职责 */
+      usage?: unknown
+      /** 本步模型耗时（单调时钟毫秒） */
+      durationMs: number
+      /** 首段非空正文等待时间；纯工具步没有正文为 null */
+      firstTextMs: number | null
+    })
+  | (Base & { type: 'tool/start'; stepId: number; callId: string; name: string; input: unknown })
+  | (Base & {
+      type: 'tool/result'
+      stepId: number
+      callId: string
+      /** 结果自描述：整批校验失败的回传没有对应 start，靠它仍可解读 */
+      name: string
+      /** 实际回传给模型的文本（限长后），失败含错误内容 */
+      content: string
+      isError: boolean
+      durationMs: number
+      /** 截断信息（#41 落地前缺省） */
+      truncated?: boolean
+      originalBytes?: number
+      modelBytes?: number
+    })
+  | (Base & {
+      type: 'turn/end'
+      /** completed=有完整答案；failed=整轮失败；interrupted=取消或进程中断（B3/B6 完善） */
+      status: 'completed' | 'failed' | 'interrupted'
+      /** 仅 completed：最终答案全文。半截流式文字永不被当作答案 */
+      answer?: string
+      error?: { kind: string; message: string }
+    })
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
+
+/** 追加时由调用方提供的形态（seq/ts 由日志填充） */
+export type NewSessionEvent = DistributiveOmit<SessionEvent, 'seq' | 'ts'>
+
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+/** 核心校验入口编号：带连字符的小写 UUID v4（Web/CLI 用 crypto.randomUUID 生成） */
+export function isValidId(id: string): boolean {
+  return UUID_V4.test(id)
+}
