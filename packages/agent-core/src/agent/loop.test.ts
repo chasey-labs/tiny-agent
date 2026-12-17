@@ -381,3 +381,65 @@ describe('runLoop 会话落账', () => {
     expect(start?.sessionId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
   })
 })
+describe('runLoop 组装层行为', () => {
+  const S1 = '11111111-1111-4111-8111-111111111111'
+  const T1 = '22222222-2222-4222-8222-222222222222'
+
+  it('context_limit：只记一次失败，不重试、不发 done、不删历史', async () => {
+    const { createMemoryLog } = await import('../session/memory.js')
+    const log = createMemoryLog()
+    async function* contextLimitModel(): AsyncGenerator<ModelEvent, void, void> {
+      yield { type: 'error', kind: 'context_limit', message: 'prompt is too long: 200000 tokens > 128000 maximum' }
+    }
+    let calls = 0
+    const callModel = () => {
+      calls++
+      return contextLimitModel()
+    }
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [fakeTool()], sessionId: S1, turnId: T1, log }))
+
+    expect(calls).toBe(1) // 不自动重试
+    const errors = events.filter((e) => e.type === 'error')
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toMatchObject({ kind: 'context_limit' })
+    expect(events.some((e) => e.type === 'done')).toBe(false)
+
+    const ends = log.events.filter((e) => e.type === 'turn/end')
+    expect(ends).toHaveLength(1) // 只记一次
+    expect(ends[0]).toMatchObject({ status: 'failed', error: { kind: 'context_limit' } })
+    // 不删历史：turn/start 与 step/start 都还在
+    expect(log.events.some((e) => e.type === 'turn/start')).toBe(true)
+    expect(log.events.some((e) => e.type === 'step/start')).toBe(true)
+  })
+
+  it('历史配对腐败：组装失败拦住请求，模型一次都没被调用', async () => {
+    const { createMemoryLog } = await import('../session/memory.js')
+    const log = createMemoryLog()
+    // 预置腐败：上一轮有调用没结果
+    log.append({
+      type: 'turn/start', sessionId: S1, turnId: T1, input: '老问题',
+    })
+    log.append({
+      type: 'assistant/message', sessionId: S1, turnId: T1, stepId: 1,
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'C1', name: 'web_fetch', input: { url: 'https://a.example' } }] },
+      stopReason: 'tool_use', durationMs: 1, firstTextMs: null,
+    })
+    log.append({ type: 'turn/end', sessionId: S1, turnId: T1, status: 'interrupted' })
+
+    let calls = 0
+    const { callModel } = modelScript([endTurn('好')])
+    const counting = (input: Parameters<typeof callModel>[0]) => {
+      calls++
+      return callModel(input)
+    }
+    const T2 = '33333333-3333-4333-8333-333333333333'
+    const events = await collect(
+      runLoop({ request: REQUEST, callModel: counting, tools: [fakeTool()], sessionId: S1, turnId: T2, log })
+    )
+    expect(calls).toBe(0) // 请求在组装层被拦下
+    expect(events[0]).toMatchObject({ type: 'error', kind: 'invalid' })
+    expect(events.some((e) => e.type === 'done')).toBe(false)
+    const end = log.events.filter((e) => e.type === 'turn/end').at(-1)
+    expect(end).toMatchObject({ turnId: T2, status: 'failed' })
+  })
+})

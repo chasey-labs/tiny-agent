@@ -2,7 +2,7 @@
 // 本文件是唯一允许出现 deepseek 私有协议知识的地方：
 // 事件序列、ping/保活、签名收集、input_json 分片拼接、usage 累计语义、异常形态都在这里消化
 import { SseParser } from './sse.js'
-import type { AssistantMessage, ContentBlock, ModelEvent } from './types.js'
+import type { AssistantMessage, ContentBlock, ModelEvent, ModelInput } from './types.js'
 
 export type DeepSeekDeps = {
   apiKey: string
@@ -12,6 +12,34 @@ export type DeepSeekDeps = {
 }
 
 const DEFAULT_UPSTREAM = 'https://api.deepseek.com'
+
+/**
+ * DeepSeek 模型目录：provider 层锚定的模型事实。
+ * 证据来源：GET /models 实测（2026-01）+ pi-ai catalog 交叉验证。
+ *   deepseek-flash   = DeepSeek-V4.1-Flash，context_window 1048576（1 Mi token），
+ *                      max_output_tokens 393216（384 Ki），输入 text+image
+ *   deepseek-v4-pro  = DeepSeek-V4-Pro，同上窗口，输入仅 text
+ * 注意 1 Mi 是 1024×1024 不是百万整——实测 409K token 输入照常 200 与此一致。
+ *
+ * 这里只放事实、不放机制。未来的消费者（每个都该直接读这张表而不是自己猜）：
+ *   · 压缩触发（#37）：usage.inputTokens / contextWindow 到阈值就压缩
+ *   · 静默超窗检测：上游收下超限请求不报错时，usage.input > contextWindow 是唯一信号
+ *     （pi-ai 证据：z.ai 等 provider 确实会静默超窗；DeepSeek 是否如此未验证）
+ *   · UI 上下文用量条：占比 = 输入 token / contextWindow
+ * 缓存经济性佐证（pi-ai catalog 定价，美元/M token）：flash 输入 0.3、
+ * cache_read 0.006——命中缓存的前缀便宜 50 倍，这就是 build.ts 四条缓存纪律的账。
+ */
+export type DeepSeekModelInfo = {
+  /** 上下文窗口 token 数 */
+  contextWindow: number
+  /** 单次输出上限 token 数 */
+  maxOutputTokens: number
+}
+
+export const DEEPSEEK_MODELS: Record<string, DeepSeekModelInfo> = {
+  'deepseek-flash': { contextWindow: 1_048_576, maxOutputTokens: 393_216 },
+  'deepseek-v4-pro': { contextWindow: 1_048_576, maxOutputTokens: 393_216 },
+}
 
 /** 协议或内容不自洽：适配层据此归一出 error(kind=invalid) */
 class ProtocolError extends Error {}
@@ -47,11 +75,12 @@ class MessageAssembler {
     // 无名 error data 帧（上游超时形态）：data 里直接是 error 对象
     if (event === null && typeof p.error === 'object' && p.error !== null) {
       const message = (p.error as { message?: unknown }).message
+      const text = typeof message === 'string' ? message : data
       return [
         {
           type: 'error',
-          kind: 'stream',
-          message: typeof message === 'string' ? message : data,
+          kind: isContextLimitMessage(text) ? 'context_limit' : 'stream',
+          message: text,
         },
       ]
     }
@@ -209,22 +238,50 @@ class MessageAssembler {
 }
 
 /** 从上游错误体（JSON 或纯文本）提取错误消息 */
-async function readErrorMessage(res: Response): Promise<string> {
+/**
+ * 上下文超限的保守检测：只有上游明确说出 token/上下文溢出才算数。
+ * 模式集参照 pi-ai utils/overflow.ts 的证据列表，只取与 anthropic 兼容端点
+ * 相关的部分——不抄全表：其余 20 家 provider 的形态我们没有，抄来是死知识。
+ *
+ * 刻意不收宽模式（如裸 /too many tokens/）：pi 的证据里 Bedrock 限流错误
+ * 「Too many tokens, please wait before trying again」是速率问题不是超窗，
+ * 宽模式会把重试能解决的限流误报成绝症。误报的代价是用户被错误引导去开新会话。
+ * 同为 400/422 的参数错误、输出顶到 max_tokens 同理不得误报。
+ */
+const OVERFLOW_PATTERNS = [
+  /prompt (?:is )?too long/i, // Anthropic 协议系（本端点的协议族）
+  /request_too_large/i, // Anthropic 字节超限错误码
+  /exceeds the context window/i, // OpenAI 系通用形态
+  /maximum context length/i, // OpenAI 兼容代理系
+  /input token count.*exceeds the maximum/i, // Google 系
+]
+
+function isContextLimitMessage(message: string): boolean {
+  return OVERFLOW_PATTERNS.some((pattern) => pattern.test(message))
+}
+
+/** HTTP 413 = 请求字节超限，与 token 超窗同族（pi 证据：多家 provider 字节限用 413） */
+function isContextLimit(status: number, message: string): boolean {
+  return status === 413 || isContextLimitMessage(message)
+}
+
+async function readErrorDetail(res: Response): Promise<{ type?: string; message: string }> {
   const text = await res.text().catch(() => '')
   try {
     const body: unknown = JSON.parse(text)
-    if (
-      typeof body === 'object' &&
-      body !== null &&
-      'error' in body &&
-      typeof (body as { error?: { message?: unknown } }).error?.message === 'string'
-    ) {
-      return (body as { error: { message: string } }).error.message
+    if (typeof body === 'object' && body !== null && 'error' in body) {
+      const err = (body as { error?: { message?: unknown; type?: unknown } }).error
+      if (typeof err?.message === 'string') {
+        return {
+          ...(typeof err.type === 'string' ? { type: err.type } : {}),
+          message: err.message,
+        }
+      }
     }
   } catch {
     // 非 JSON 错误体，原文返回
   }
-  return text || res.statusText
+  return { message: text || res.statusText }
 }
 
 /**
@@ -233,15 +290,25 @@ async function readErrorMessage(res: Response): Promise<string> {
  * 内容与协议不自洽归一成 invalid。error 之后不再出事件。
  */
 export async function* streamDeepSeek(
-  body: Record<string, unknown>,
+  input: ModelInput,
   { apiKey, upstreamOrigin = DEFAULT_UPSTREAM, fetchImpl = fetch, signal }: DeepSeekDeps
 ): AsyncGenerator<ModelEvent, void, void> {
+  // 协议转换的全部内容：选项展开 + 强制 stream:true。
+  // 「模型该看到什么」在组装层已决定，这里不增删任何内容
+  const wire = {
+    ...input.options,
+    model: input.model,
+    messages: input.messages,
+    ...(input.system !== undefined ? { system: input.system } : {}),
+    tools: input.tools,
+    stream: true,
+  }
   let upstream: Response
   try {
     upstream = await fetchImpl(`${upstreamOrigin}/anthropic/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': apiKey },
-      body: JSON.stringify({ ...body, stream: true }),
+      body: JSON.stringify(wire),
       signal,
     })
   } catch (err) {
@@ -251,11 +318,12 @@ export async function* streamDeepSeek(
   }
 
   if (!upstream.ok) {
+    const detail = await readErrorDetail(upstream)
     yield {
       type: 'error',
-      kind: 'http',
+      kind: isContextLimit(upstream.status, detail.message) ? 'context_limit' : 'http',
       status: upstream.status,
-      message: await readErrorMessage(upstream),
+      message: detail.message,
     }
     return
   }

@@ -17,7 +17,8 @@
 // 把工具的存在告知模型（schema 注入）、诚实执行模型的调用请求、
 // 把结果原样回传。这是 agent 与 chatbot 的分界线。
 import type { AgentEvent } from '@tiny-agent/shared'
-import type { ContentBlock, ModelEvent } from '../providers/types.js'
+import { buildContext } from '../context/build.js'
+import type { ContentBlock, ModelEvent, ModelInput } from '../providers/types.js'
 import { isValidId } from '../session/events.js'
 import { createMemoryLog, type SessionLog } from '../session/memory.js'
 
@@ -41,7 +42,8 @@ export type LoopTool = {
   execute: (call: ToolCall) => Promise<ToolResult>
 }
 
-export type ModelCaller = (body: Record<string, unknown>) => AsyncGenerator<ModelEvent, void, void>
+/** 模型调用入口：吃组装好的 provider 无关输入。适配层只做协议转换，没有内容裁量权 */
+export type ModelCaller = (input: ModelInput) => AsyncGenerator<ModelEvent, void, void>
 
 export type LoopDeps = {
   /** 原始请求体（model/messages/max_tokens/…）。tools 字段被核心覆盖——不接受调用方替换工具定义 */
@@ -121,7 +123,6 @@ export async function* runLoop({
   const theLog = log ?? createMemoryLog()
 
   const initialMessages = Array.isArray(request.messages) ? request.messages : []
-  const messages: unknown[] = [...initialMessages]
   const schemas = tools.map((t) => t.schema)
   const options = Object.fromEntries(
     Object.entries(request).filter(([k]) => k !== 'messages' && k !== 'tools' && k !== 'stream')
@@ -139,7 +140,7 @@ export async function* runLoop({
   }
 
   for (let step = 1; step <= maxSteps; step++) {
-    theLog.append({
+    const stepStartEvent = theLog.append({
       type: 'step/start',
       sessionId: sid,
       turnId: tid,
@@ -151,9 +152,16 @@ export async function* runLoop({
       options,
     })
 
-    // 工具在这里「进入」模型的世界：schema 随每次请求上行，
-    // 模型据此决定是否发起 tool_use。messages 每步都在变（工具结果追加），所以逐步重建
-    const body = { ...request, messages, tools: schemas }
+    // ── 上下文组装：每步从事件日志重建，不维护可变的 messages ──
+    // 这是「日志即唯一真相源」闭环的地方：模型看到的一切都能从记录复算，
+    // 也意味着配对腐败（历史缺结果）会在这里拦住请求，而不是发给上游撞协议错误
+    if (stepStartEvent.type !== 'step/start') {throw new Error('unreachable')}
+    const built = buildContext(theLog.events, stepStartEvent)
+    if (!built.ok) {
+      failTurn('invalid', built.reason)
+      yield invalid(built.reason)
+      return
+    }
     const stepStart = performance.now()
     let firstTextMs: number | null = null
     let finish: Extract<ModelEvent, { type: 'finish' }> | undefined
@@ -164,7 +172,7 @@ export async function* runLoop({
     // 文本/思考增量实时透传给 UI（不攒批——滴速是产品价值）；
     // usage 只记最后一次（步内累计语义）；finish 到来即步终。
     // 注意此时还不能执行任何工具：参数流式分片，finish 之前不完整
-    for await (const event of callModel(body)) {
+    for await (const event of callModel(built.input)) {
       switch (event.type) {
         case 'text_delta':
           if (firstTextMs === null && event.text !== '') {
@@ -267,19 +275,12 @@ export async function* runLoop({
 
     // 从完整助手消息中提取本批调用（tool_use.id 即 callId，与结果配对全靠它）
     const calls = finish.message.content.filter((b): b is ToolUseBlock => b.type === 'tool_use')
-    const results = yield* executeBatch(calls, tools, signal, { log: theLog, sessionId: sid, turnId: tid, stepId: step })
-    // 闭环合拢：助手消息原样入史（含思考签名，协议要求），
-    // 工具结果按调用顺序以 user 角色的 tool_result 块回传——模型下一步据此继续
-    messages.push(finish.message, { role: 'user', content: results })
+    yield* executeBatch(calls, tools, signal, { log: theLog, sessionId: sid, turnId: tid, stepId: step })
+    // 闭环合拢不靠手动拼消息：助手消息与工具结果都已落账（assistant/message、
+    // tool/result），下一步的 buildContext 会从日志把它们重建进上下文——
+    // 这同时保证回传给模型的就是记录里的，一字不差（缓存前缀不破）
     if (signal?.aborted) {return} // 取消不收尾为成功或失败——B3 会完善中断记录
   }
-}
-
-type ToolResultBlock = {
-  type: 'tool_result'
-  tool_use_id: string
-  content: string
-  is_error?: boolean
 }
 
 type BatchContext = {
@@ -291,16 +292,18 @@ type BatchContext = {
 
 /**
  * 整批校验 + 串行执行。
- * 校验是全有或全无：任一项无效则整批执行 0 次，各项按序标错回传（模型可据此修正）。
+ * 校验是全有或全无：任一项无效则整批执行 0 次，各项按序标错落账（模型可据此修正）。
  * 执行是逐项 resilient：第一项失败不阻止第二项，失败项标错。
  * 两种失败都是回传给模型的工具结果——对模型可见，所以都必须落账。
+ * 本函数不返回结果：结果的归宿是会话日志，下一步由 buildContext 从日志重建，
+ * 不存在第二份可变副本（model-visible ⟺ logged 的结构保证）。
  */
 async function* executeBatch(
   calls: ToolUseBlock[],
   tools: LoopTool[],
   signal: AbortSignal | undefined,
   ctx: BatchContext
-): AsyncGenerator<AgentEvent, ToolResultBlock[], void> {
+): AsyncGenerator<AgentEvent, void, void> {
   const { log, sessionId, turnId, stepId } = ctx
 
   // ── 第一道工序：整批校验（全有或全无）──
@@ -313,7 +316,7 @@ async function* executeBatch(
   })
 
   if (reasons.some((r) => r !== null)) {
-    return calls.map((call, i) => {
+    for (const [i, call] of calls.entries()) {
       const content = reasons[i] ?? '同批其他调用参数无效，本调用未执行'
       // 未执行所以无 tool/start；但回传文本对模型可见，必须落账
       log.append({
@@ -327,15 +330,14 @@ async function* executeBatch(
         isError: true,
         durationMs: 0,
       })
-      return { type: 'tool_result' as const, tool_use_id: call.id, content, is_error: true }
-    })
+    }
+    return
   }
 
   // ── 第二道工序：逐项串行执行（resilient）──
   // 与校验相反：单项失败不阻止后续项——每项调用是独立请求，模型要知道
   // 每一项的真实结局。串行而非并行：v1 工具少且有副作用，保序执行让
   // 事件日志与现实严格一致；并行是 D 组性能票的事
-  const results: ToolResultBlock[] = []
   for (const call of calls) {
     const tool = tools.find((t) => t.name === call.name)
     if (!tool) {continue} // 整批校验已保证存在
@@ -371,12 +373,5 @@ async function* executeBatch(
     })
     yield { type: 'tool_output', callId: call.id, output: result.content }
     yield { type: 'tool_finished', callId: call.id, isError: result.isError === true }
-    results.push({
-      type: 'tool_result',
-      tool_use_id: call.id,
-      content: result.content,
-      ...(result.isError === true ? { is_error: true } : {}),
-    })
   }
-  return results
 }
