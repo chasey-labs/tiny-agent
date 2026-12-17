@@ -3,7 +3,7 @@
 import type { Context } from 'hono'
 import { isChatRequest, type AgentEvent, type ApiErrorBody } from '@tiny-agent/shared'
 import { runLoop } from '@tiny-agent/agent-core/agent/loop'
-import { streamDeepSeek } from '@tiny-agent/agent-core/providers/deepseek'
+import { streamDeepSeek } from '@tiny-agent/provider/deepseek'
 import { createWebFetchTool } from '@tiny-agent/agent-core/tools/web-fetch'
 import { encodeSse, pumpEvents } from './stream/pump.js'
 

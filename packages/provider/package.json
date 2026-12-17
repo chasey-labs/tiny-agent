@@ -1,0 +1,20 @@
+{
+  "name": "@tiny-agent/provider",
+  "version": "0.0.0",
+  "description": "Provider 层：模型访问的归一化。方言（协议解析）与厂商（URL/鉴权/模型事实）分离，参照 pi-ai 分层。不依赖 agent 概念",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./types": "./src/types.ts",
+    "./deepseek": "./src/deepseek.ts"
+  },
+  "scripts": {
+    "type": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "~22.20.8",
+    "typescript": "7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

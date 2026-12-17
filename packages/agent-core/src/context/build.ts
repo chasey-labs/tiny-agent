@@ -31,7 +31,7 @@
 // 配对腐败（调用缺结果、结果对不上调用）→ 阻止请求，报错给 loop。
 // 不补记录、不猜测、不绕路——修复是恢复逻辑（B6）的职责，
 // 组装器替它补洞只会让腐败永远隐形。
-import type { Message, ModelInput, UserContentBlock } from '../providers/types.js'
+import type { Message, ModelInput, UserContentBlock } from '@tiny-agent/provider/types'
 import type { SessionEvent } from '../session/events.js'
 
 type StepStart = Extract<SessionEvent, { type: 'step/start' }>

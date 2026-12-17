@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
 import { runLoop, type LoopTool, type ToolResult } from './loop.js'
-import type { AssistantMessage, ContentBlock, ModelEvent } from '../providers/types.js'
+import type { AssistantMessage, ContentBlock, ModelEvent } from '@tiny-agent/provider/types'
 
 async function* eventsOf(list: ModelEvent[]): AsyncGenerator<ModelEvent, void, void> {
   for (const event of list) {yield event}

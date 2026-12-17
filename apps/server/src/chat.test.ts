@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
 import { runLoop } from '@tiny-agent/agent-core/agent/loop'
-import { streamDeepSeek } from '@tiny-agent/agent-core/providers/deepseek'
+import { streamDeepSeek } from '@tiny-agent/provider/deepseek'
 import { createWebFetchTool } from '@tiny-agent/agent-core/tools/web-fetch'
 import { createApp } from './app.js'
 
@@ -359,6 +359,16 @@ describe('库壳分离机械检验', () => {
     for (const file of files) {
       const src = readFileSync(join(coreSrc, file), 'utf8').toLowerCase()
       expect(src).not.toContain('hono')
+    }
+  })
+
+  it('core 只依赖 provider 的类型，不 import 任何厂商实现', () => {
+    const files = tsFiles(coreSrc)
+    expect(files.length).toBeGreaterThan(0)
+    for (const file of files) {
+      const src = readFileSync(join(coreSrc, file), 'utf8')
+      // types 是契约可以共享；deepseek 等实现路径出现即越界
+      expect(src).not.toMatch(/@tiny-agent\/provider\/(?!types)\w/)
     }
   })
 })
