@@ -10,7 +10,7 @@ import { encodeSse, pumpEvents } from './stream/pump.js'
 export type ChatDeps = {
   /** 每次请求时取 Key（未来用户配置热更新时不用重启） */
   getApiKey: () => string | undefined
-  /** 模型方言：DeepSeek 两种端点平等，用哪个是部署决策。缺省 anthropic（最被演练的路径） */
+  /** 模型方言：DeepSeek 两种端点平等，用哪个是部署决策。缺省 openai（DeepSeek 原生协议） */
   dialect?: 'anthropic' | 'openai'
   /** 上游地址，测试时可替换 */
   upstreamOrigin?: string
@@ -26,7 +26,7 @@ const SSE_HEADERS = {
 }
 
 export const chatProxy =
-  ({ getApiKey, dialect = 'anthropic', upstreamOrigin, fetchImpl }: ChatDeps) =>
+  ({ getApiKey, dialect = 'openai', upstreamOrigin, fetchImpl }: ChatDeps) =>
   async (c: Context): Promise<Response> => {
     const apiKey = getApiKey()
     if (!apiKey) {
@@ -55,7 +55,7 @@ export const chatProxy =
     }
     // 方言选择在部署配置层落地：loop 对下方说的是哪种方言无感，
     // 这正是归一化的结构意义——换方言不改 loop 一个字符
-    const streamDialect = dialect === 'openai' ? streamDeepSeekOpenAi : streamDeepSeekAnthropic
+    const streamDialect = dialect === 'anthropic' ? streamDeepSeekAnthropic : streamDeepSeekOpenAi
     const agentEvents: AsyncGenerator<AgentEvent, void, void> = runLoop({
       request: body,
       callModel: (requestBody) => streamDialect(requestBody, deps),

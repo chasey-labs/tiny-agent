@@ -13,11 +13,11 @@ describe('loadConfig', () => {
     }
   })
 
-  it('Key 正常时返回配置，PORT 缺省用 8100，方言缺省 anthropic', () => {
+  it('Key 正常时返回配置，PORT 缺省用 8100，方言缺省 openai（原生协议）', () => {
     expect(loadConfig({ DEEPSEEK_API_KEY: 'sk-test' })).toEqual({
       apiKey: 'sk-test',
       port: 8100,
-      dialect: 'anthropic',
+      dialect: 'openai',
     })
   })
 

@@ -34,9 +34,10 @@ export function loadConfig(env: Record<string, string | undefined>): ServerConfi
     throw new ConfigError(`PORT 必须是 1-65535 的整数，当前值: ${rawPort}`)
   }
 
-  // 方言缺省 anthropic：不是因为它更正统（OpenAI 端点才是 DeepSeek 原生），
-  // 而是它目前是最被充分演练的路径（签名回传/缓存纪律的验证都在这条链路上）
-  const rawDialect = env.DEEPSEEK_DIALECT ?? 'anthropic'
+  // 方言缺省 openai：它是 DeepSeek 的原生协议（anthropic 端点是后加的兼容层）。
+  // anthropic 路径仍可通过 DEEPSEEK_DIALECT=anthropic 选择——签名回传/
+  // 缓存纪律的验证资产在那条链路上，不会被淘汰
+  const rawDialect = env.DEEPSEEK_DIALECT ?? 'openai'
   if (rawDialect !== 'anthropic' && rawDialect !== 'openai') {
     throw new ConfigError(`DEEPSEEK_DIALECT 必须是 anthropic 或 openai，当前值: ${rawDialect}`)
   }
