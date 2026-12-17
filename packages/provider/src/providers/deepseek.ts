@@ -2,6 +2,7 @@
 // 本文件的全部职责：URL 在哪、用什么头鉴权、有哪些模型——
 // 协议解析在 api/anthropic-messages.ts（方言层），本文件一个 SSE 字节都不认识。
 import { streamAnthropicMessages } from '../api/anthropic-messages.js'
+import { streamOpenAiCompletions } from '../api/openai-completions.js'
 import type { ModelEvent, ModelInput } from '../types.js'
 
 export type DeepSeekDeps = {
@@ -55,6 +56,28 @@ export async function* streamDeepSeek(
     {
       url: `${upstreamOrigin}/anthropic/v1/messages`,
       headers: { 'x-api-key': apiKey },
+    },
+    { ...(fetchImpl !== undefined ? { fetchImpl } : {}), ...(signal !== undefined ? { signal } : {}) }
+  )
+}
+
+/**
+ * DeepSeek 流式调用（OpenAI 方言）。
+ * 官方同时提供两种方言的端点，厂商知识的差异全部体现在这里：
+ *   anthropic 方言：/anthropic/v1/messages + x-api-key
+ *   OpenAI 方言：  /chat/completions + Bearer（实测 2026-01）
+ * 与 anthropic 方言的选择是部署决策——功能等价时优先哪个留给上层，
+ * 本层只保证两种都真实可用。
+ */
+export async function* streamDeepSeekOpenAi(
+  input: ModelInput,
+  { apiKey, upstreamOrigin = DEFAULT_UPSTREAM, fetchImpl, signal }: DeepSeekDeps
+): AsyncGenerator<ModelEvent, void, void> {
+  yield* streamOpenAiCompletions(
+    input,
+    {
+      url: `${upstreamOrigin}/chat/completions`,
+      headers: { authorization: `Bearer ${apiKey}` },
     },
     { ...(fetchImpl !== undefined ? { fetchImpl } : {}), ...(signal !== undefined ? { signal } : {}) }
   )
