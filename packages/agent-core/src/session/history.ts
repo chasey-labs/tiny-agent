@@ -1,6 +1,6 @@
 // session/history.ts - 投影：同一份事件记录 → 用户可见历史
 // 铁律在投影层执行：思考签名、鉴权信息不出现在视图里；半截流式文字不是答案
-import type { ContentBlock } from '../providers/types.js'
+import type { ContentBlock } from '@tiny-agent/provider/types'
 import type { SessionEvent } from './events.js'
 
 export type HistoryItem =

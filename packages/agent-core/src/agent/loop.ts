@@ -18,7 +18,7 @@
 // 把结果原样回传。这是 agent 与 chatbot 的分界线。
 import type { AgentEvent } from '@tiny-agent/shared'
 import { buildContext } from '../context/build.js'
-import type { ContentBlock, ModelEvent, ModelInput } from '../providers/types.js'
+import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import { isValidId } from '../session/events.js'
 import { createMemoryLog, type SessionLog } from '../session/memory.js'
 

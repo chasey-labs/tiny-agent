@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
 import { runLoop, type LoopTool } from '../agent/loop.js'
-import type { AssistantMessage, ContentBlock, ModelEvent, ModelInput } from '../providers/types.js'
+import type { AssistantMessage, ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import { createMemoryLog, type SessionLog } from '../session/memory.js'
 import type { SessionEvent } from '../session/events.js'
 import { buildContext } from './build.js'

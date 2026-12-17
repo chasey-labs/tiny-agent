@@ -14,6 +14,7 @@
   "dependencies": {
     "@hono/node-server": "^1.19.9",
     "@tiny-agent/agent-core": "workspace:*",
+    "@tiny-agent/provider": "workspace:*",
     "@tiny-agent/shared": "workspace:*",
     "dotenv": "^18.0.10",
     "hono": "^4.10.7"

@@ -1,7 +1,7 @@
 // session/events.ts - 会话事件：唯一真相源的类型定义
 // 只追加、按 seq 有序。模型可见 ⟺ 已记录：发给模型的一切必须能从这里重建（#36 组装器消费）
 // 不存鉴权信息；思考签名只为协议回传保留，投影给 UI 时剥掉
-import type { AssistantMessage } from '../providers/types.js'
+import type { AssistantMessage } from '@tiny-agent/provider/types'
 
 type Base = {
   /** 由日志在追加时分配，从 1 连续递增 */
