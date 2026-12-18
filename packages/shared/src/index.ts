@@ -46,10 +46,19 @@ export type AgentEvent =
   | { type: 'tool_finished'; callId: string; isError: boolean }
   /** 唯一完整终界；done 之前流结束一律按不完整处理 */
   | { type: 'done' }
-  /** 统一错误形态。kind：http=流开始前非 200；stream=上游错误帧；interrupted=流不完整中断（模型断流）；cancelled=用户主动停止本轮；network=上游不可达；invalid=回复内容不可用（截断/拒答/协议矛盾等）；step_limit=轮内步数超限；context_limit=模型明确报上下文超限 */
+  /** 统一错误形态。kind：http=流开始前非 200；stream=上游错误帧；interrupted=流不完整中断（模型断流）；cancelled=用户主动停止本轮；storage_error=会话记录持久化失败（含最后确认 seq）；network=上游不可达；invalid=回复内容不可用（截断/拒答/协议矛盾等）；step_limit=轮内步数超限；context_limit=模型明确报上下文超限 */
   | {
       type: 'error'
-      kind: 'http' | 'stream' | 'interrupted' | 'network' | 'invalid' | 'step_limit' | 'context_limit' | 'cancelled'
+      kind:
+        | 'http'
+        | 'stream'
+        | 'interrupted'
+        | 'network'
+        | 'invalid'
+        | 'step_limit'
+        | 'context_limit'
+        | 'cancelled'
+        | 'storage_error'
       message: string
       status?: number
     }

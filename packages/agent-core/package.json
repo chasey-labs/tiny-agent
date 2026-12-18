@@ -9,7 +9,8 @@
     "./tools/web-fetch": "./src/tools/web-fetch.ts",
     "./agent/run-turn": "./src/agent/run-turn.ts",
     "./session/events": "./src/session/events.ts",
-    "./session/memory": "./src/session/memory.ts"
+    "./session/memory": "./src/session/memory.ts",
+    "./session/jsonl": "./src/session/jsonl.ts"
   },
   "scripts": {
     "type": "tsc -p tsconfig.json",

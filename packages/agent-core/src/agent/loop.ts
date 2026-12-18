@@ -16,11 +16,22 @@
 // 注意：loop 不「决定」调不调工具——决策权在模型。loop 的职责是
 // 把工具的存在告知模型（schema 注入）、诚实执行模型的调用请求、
 // 把结果原样回传。这是 agent 与 chatbot 的分界线。
+//
+// ── 持久化先于进度（#25）────────────────────────────────────
+// 每个前进点都门控在 sync() 上：记录没落盘，世界不许变——
+//   step/start 已同步   → 才能请求模型
+//   tool/start 已同步   → 才能执行工具
+//   tool/result 已同步  → 才能发 tool_finished 或追问
+//   turn/end 已同步     → 才能发 done
+// 磁盘上的日志永远领先于现实世界：崩溃恢复（#27）时，
+// 「记了没做」可以谨慎重试，「做了没记」只能是 unknown。
+// sync 失败即停写停调用：报 storage_error（含最后确认 seq），
+// 不补写虚假的成功或中断记录——写盘坏了还拿写盘报告就滑稽了。
 import type { AgentEvent } from '@tiny-agent/shared'
 import { buildContext } from '../context/build.js'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import { isValidId } from '../session/events.js'
-import { createMemoryLog, type SessionLog } from '../session/memory.js'
+import { createMemoryLog, StorageError, type SessionLog } from '../session/memory.js'
 
 export type ToolCall = { id: string; name: string; input: unknown }
 export type ToolResult = { content: string; isError?: boolean }
@@ -210,10 +221,34 @@ export async function* runLoop({
       error: { kind: 'cancelled', message: CANCEL_MESSAGE },
     })
   }
-  /** 取消检查点的统一形态：落账 + 事件。调用后必须立即 return */
-  const cancelCheckpoint = (): AgentEvent => {
+  // ── 持久化门（#25 的进度闸）──
+  // 返回 null=已确认持久；非 null=storage_error 事件（调用方 yield 后立即 return）。
+  // 失败只报一次：首次失败后 loop 立即停，后续闸门不会再被走到
+  let storageBroken = false
+  const syncOrReport = async (): Promise<AgentEvent | null> => {
+    if (storageBroken) {
+      return { type: 'error', kind: 'storage_error', message: '保存失败：存储已处于失败态' }
+    }
+    try {
+      await theLog.sync()
+      return null
+    } catch (err) {
+      storageBroken = true
+      // durableSeq 是内存态事实：上报不依赖再次写盘（写盘坏了还拿写盘报告就滑稽了）
+      const durableSeq = err instanceof StorageError ? err.durableSeq : 0
+      const detail = err instanceof Error ? err.message : String(err)
+      return {
+        type: 'error',
+        kind: 'storage_error',
+        message: `保存失败：已确认持久到第 ${durableSeq} 条，之后的进展可能丢失。${detail}`,
+      }
+    }
+  }
+  /** 取消检查点的统一形态：落账 + 持久化 + 事件。记录没落盘就不报告终局——
+      取消记录同样是恢复的依据，sync 不感知取消信号（落账永远值得完成） */
+  const cancelCheckpoint = async (): Promise<AgentEvent> => {
     finalizeCancel()
-    return cancelled(CANCEL_MESSAGE)
+    return (await syncOrReport()) ?? cancelled(CANCEL_MESSAGE)
   }
 
   for (let step = 1; step <= maxSteps; step++) {
@@ -234,15 +269,24 @@ export async function* runLoop({
     // 也意味着配对腐败（历史缺结果）会在这里拦住请求，而不是发给上游撞协议错误
     // 停点【准备请求模型】：取消发生在两步之间时在这里收口，后续调用 0 次
     if (signal?.aborted) {
-      yield cancelCheckpoint()
+      yield await cancelCheckpoint()
       return
+    }
+    // 进度闸【请求模型前】：turn/start 与 step/start 没落盘就不许发请求——
+    // 否则崩溃后日志里没有这一步存在过的痕迹，模型却已经在烧钱
+    {
+      const broken = await syncOrReport()
+      if (broken) {
+        yield broken
+        return
+      }
     }
     onPhase?.({ kind: 'model_request', stepId: step })
     if (stepStartEvent.type !== 'step/start') {throw new Error('unreachable')}
     const built = buildContext(theLog.events, stepStartEvent)
     if (!built.ok) {
       failTurn('invalid', built.reason)
-      yield invalid(built.reason)
+      yield (await syncOrReport()) ?? invalid(built.reason)
       return
     }
     const stepStart = performance.now()
@@ -271,7 +315,7 @@ export async function* runLoop({
           break
         case 'error': {
           failTurn(event.kind, event.message)
-          yield {
+          yield (await syncOrReport()) ?? {
             type: 'error',
             kind: event.kind,
             message: event.message,
@@ -296,7 +340,7 @@ export async function* runLoop({
       }
       const message = '模型事件流不完整结束'
       failTurn('interrupted', message)
-      yield { type: 'error', kind: 'interrupted', message }
+      yield (await syncOrReport()) ?? { type: 'error', kind: 'interrupted', message }
       return
     }
 
@@ -337,6 +381,15 @@ export async function* runLoop({
         status: 'completed',
         answer: textOfMessage(finish.message.content),
       })
+      // 进度闸【发 done 前】：turn/end 没落盘就不许报告完成——
+      // 「答案已保存而 done 未送达」是合法状态，反过来不是
+      {
+        const broken = await syncOrReport()
+        if (broken) {
+          yield broken
+          return
+        }
+      }
       if (usageSteps > 0) {
         yield {
           type: 'usage',
@@ -355,7 +408,7 @@ export async function* runLoop({
             ? '模型拒绝回答'
             : `未知结束原因：${stopReason}`
       failTurn('invalid', message)
-      yield invalid(message)
+      yield (await syncOrReport()) ?? invalid(message)
       return
     }
 
@@ -364,24 +417,32 @@ export async function* runLoop({
     if (step === maxSteps) {
       const message = `一轮内模型请求达到上限（${maxSteps} 次）`
       failTurn('step_limit', message)
-      yield { type: 'error', kind: 'step_limit', message }
+      yield (await syncOrReport()) ?? { type: 'error', kind: 'step_limit', message }
       return
     }
 
     // 停点【工具执行前】：取消发生在这里则整批不启动（配平补 not_started）
     if (signal?.aborted) {
-      yield cancelCheckpoint()
+      yield await cancelCheckpoint()
       return
     }
     // 从完整助手消息中提取本批调用（tool_use.id 即 callId，与结果配对全靠它）
     const calls = finish.message.content.filter((b): b is ToolUseBlock => b.type === 'tool_use')
-    yield* executeBatch(calls, tools, signal, { log: theLog, sessionId: sid, turnId: tid, stepId: step }, onPhase)
+    yield* executeBatch(
+      calls,
+      tools,
+      signal,
+      { log: theLog, sessionId: sid, turnId: tid, stepId: step, syncOrReport },
+      onPhase
+    )
     // 闭环合拢不靠手动拼消息：助手消息与工具结果都已落账（assistant/message、
     // tool/result），下一步的 buildContext 会从日志把它们重建进上下文——
     // 这同时保证回传给模型的就是记录里的，一字不差（缓存前缀不破）
+    // 批内存储失败：错误事件已在批内产出，loop 不再前进（防重复报告）
+    if (storageBroken) {return}
     // 批执行中被取消：在这里收口（在飞调用的缺口由配平补 unknown/not_started）
     if (signal?.aborted) {
-      yield cancelCheckpoint()
+      yield await cancelCheckpoint()
       return
     }
   }
@@ -392,6 +453,7 @@ type BatchContext = {
   sessionId: string
   turnId: string
   stepId: number
+  syncOrReport: () => Promise<AgentEvent | null>
 }
 
 /**
@@ -458,6 +520,17 @@ async function* executeBatch(
       input: call.input,
     })
     yield { type: 'tool_started', callId: call.id, name: call.name, input: call.input }
+    // 进度闸【执行工具前】：tool/start（连同之前的 assistant/message）没落盘
+    // 就不许碰真实世界——崩溃后日志必须能说清「这个副作用到底开始没有」
+    {
+      const broken = await ctx.syncOrReport()
+      if (broken) {
+        yield broken
+        return
+      }
+    }
+    // 闸门后的取消检查：sync 等待期间取消可能才到——没执行就是没执行
+    if (signal?.aborted) {return}
     onPhase?.({ kind: 'tool_exec', stepId, callId: call.id })
     const toolStart = performance.now()
     let result: ToolResult
@@ -481,6 +554,15 @@ async function* executeBatch(
       isError: result.isError === true,
       durationMs,
     })
+    // 进度闸【发 tool_finished 前】：结果没落盘就不许宣告结局——
+    // 崩溃后恢复靠这份记录判断「做没做完」，宣告先于落盘就是说谎
+    {
+      const broken = await ctx.syncOrReport()
+      if (broken) {
+        yield broken
+        return
+      }
+    }
     yield { type: 'tool_output', callId: call.id, output: result.content }
     yield { type: 'tool_finished', callId: call.id, isError: result.isError === true }
   }
