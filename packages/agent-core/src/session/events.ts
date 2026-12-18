@@ -1,6 +1,8 @@
 // session/events.ts - 会话事件：唯一真相源的类型定义
 // 只追加、按 seq 有序。模型可见 ⟺ 已记录：发给模型的一切必须能从这里重建（#36 组装器消费）
 // 不存鉴权信息；思考签名只为协议回传保留，投影给 UI 时剥掉
+// 序列化对（serializeEvent/parseEventLine）也住在这里：格式知识与类型同源，
+// 版本演进时类型与编码不会脱节——索引（seq/turnId 检索）永远能从日志重建
 import type { AssistantMessage } from '@tiny-agent/provider/types'
 
 type Base = {
@@ -78,4 +80,36 @@ const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 /** 核心校验入口编号：带连字符的小写 UUID v4（Web/CLI 用 crypto.randomUUID 生成） */
 export function isValidId(id: string): boolean {
   return UUID_V4.test(id)
+}
+
+// ── JSONL 线格式 ────────────────────────────────────────────────
+// 每行一个完整事件 JSON，外加 v（格式版本）。恢复（#27）按行解析、
+// 按 seq 校验连续性；版本不一致的行拒绝沉默吞掉——诚实报坏。
+
+/** 当前线格式版本。结构变更时递增并在 parseEventLine 处理旧版 */
+export const EVENT_LINE_VERSION = 1
+
+/** 事件 → 一行 JSONL（不含换行符） */
+export function serializeEvent(event: SessionEvent): string {
+  return JSON.stringify({ v: EVENT_LINE_VERSION, ...event })
+}
+
+/**
+ * 一行 JSONL → 事件。解析失败/版本不符返回 null——调用方决定
+ * 是拒绝整份日志还是跳过（恢复策略的选择权在恢复层，不在格式层）
+ */
+export function parseEventLine(line: string): SessionEvent | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(line)
+  } catch {
+    return null
+  }
+  if (typeof raw !== 'object' || raw === null) {return null}
+  const rec = raw as Record<string, unknown>
+  if (rec.v !== EVENT_LINE_VERSION) {return null}
+  if (typeof rec.seq !== 'number' || typeof rec.type !== 'string') {return null}
+  const { v: _v, ...event } = rec
+  void _v
+  return event as unknown as SessionEvent
 }

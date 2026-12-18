@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
 import { runLoop, type LoopTool, type ToolResult } from './loop.js'
+import { createMemoryLog, StorageError, type SessionLog } from '../session/memory.js'
 import type { AssistantMessage, ContentBlock, ModelEvent } from '@tiny-agent/provider/types'
 
 async function* eventsOf(list: ModelEvent[]): AsyncGenerator<ModelEvent, void, void> {
@@ -441,5 +442,192 @@ describe('runLoop 组装层行为', () => {
     expect(events.some((e) => e.type === 'done')).toBe(false)
     const end = log.events.filter((e) => e.type === 'turn/end').at(-1)
     expect(end).toMatchObject({ turnId: T2, status: 'failed' })
+  })
+})
+
+// ── #25 门控验收：持久化先于进度 ────────────────────────────────
+// 可控同步日志：allow(n) 之后第 n+1 次 sync 挂起——门控时序由此精确掌控
+
+type SyncControl = {
+  log: SessionLog
+  syncCount: () => number
+  /** 再放行 n 次 sync，之后挂起；挂起中的 sync 由 resume 放行 */
+  allow: (n: number) => void
+  resume: () => void
+  failAt: (durableSeq: number) => void
+}
+
+function controllableLog(): SyncControl {
+  const inner = createMemoryLog()
+  let count = 0
+  let passes = Infinity // 剩余放行次数：每次 sync 消耗 1，归零则挂起
+  let failure: StorageError | null = null
+  const waiters: (() => void)[] = []
+  const wake = (): void => {
+    for (const w of waiters.splice(0)) {w()}
+  }
+  const log: SessionLog = {
+    append: (e) => inner.append(e),
+    get lastSeq() {
+      return inner.lastSeq
+    },
+    get durableSeq() {
+      return inner.durableSeq
+    },
+    get events() {
+      return inner.events
+    },
+    async sync() {
+      count++
+      for (;;) {
+        if (failure) {throw failure}
+        if (passes > 0) {
+          passes--
+          return
+        }
+        await new Promise<void>((resolve) => {
+          waiters.push(resolve)
+        })
+      }
+    },
+  }
+  return {
+    log,
+    syncCount: () => count,
+    allow: (n) => {
+      passes = n
+      wake() // 唤醒已挂起的 sync 重估——「再放行 n 次」的语义
+    },
+    resume: () => {
+      passes = Infinity
+      wake()
+    },
+    failAt: (durableSeq) => {
+      failure = new StorageError('磁盘满了', durableSeq)
+      wake()
+    },
+  }
+}
+
+/** 等条件成立的有限轮询（0ms macrotask 冲洗，非 sleep 等待） */
+async function until(cond: () => boolean, spins = 200): Promise<void> {
+  for (let i = 0; i < spins && !cond(); i++) {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+  if (!cond()) {throw new Error('until 条件超时')}
+}
+
+const toolUseBlock = (id: string): ContentBlock => ({
+  type: 'tool_use',
+  id,
+  name: 'web_fetch',
+  input: { url: 'https://example.com' },
+})
+
+describe('runLoop 持久化门控（#25）', () => {
+  it('step/start 未同步则不请求模型；放行后才发出', async () => {
+    const ctl = controllableLog()
+    ctl.allow(0) // 第一次 sync 即挂起
+    const { callModel, requests } = modelScript([endTurn('答案')])
+    const done = collect(runLoop({ request: REQUEST, callModel, tools: [], log: ctl.log }))
+
+    await until(() => ctl.syncCount() >= 1) // sync 已被请求
+    expect(requests.length).toBe(0) // 但未放行前模型请求 0 次
+
+    ctl.resume()
+    const events = await done
+    expect(requests.length).toBe(1)
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+  })
+
+  it('tool/start 未同步则不执行工具；tool/result 未同步则不发 tool_finished', async () => {
+    const ctl = controllableLog()
+    ctl.allow(1) // step/start 门放行 1 次，之后挂起（停在工具执行门）
+    const { callModel } = modelScript([
+      [finishWith('tool_use', [toolUseBlock('C1')])],
+      endTurn('答案'),
+    ])
+    const tool = fakeTool()
+    const seen: AgentEvent[] = []
+    const eventsPromise = (async (): Promise<AgentEvent[]> => {
+      for await (const e of runLoop({ request: REQUEST, callModel, tools: [tool], log: ctl.log })) {
+        seen.push(e)
+      }
+      return seen
+    })()
+
+    await until(() => ctl.syncCount() >= 2) // 工具执行门 sync 已请求且挂起
+    // 挂起期间冲洗若干轮——execute 始终没被调用（未同步则不碰真实世界）
+    await new Promise((r) => setTimeout(r, 20))
+    expect(tool.executeCalls.length).toBe(0)
+
+    // 放行执行门：execute 跑完、result 落账，但结果门（第 3 次 sync）再次挂起
+    ctl.allow(1)
+    await until(() => ctl.syncCount() >= 3)
+    await until(() => tool.executeCalls.length === 1) // execute 已真实执行
+    // 结果未同步：tool_output/tool_finished 都没发——宣告不许先于落盘
+    expect(seen.some((e) => e.type === 'tool_output')).toBe(false)
+    expect(seen.some((e) => e.type === 'tool_finished')).toBe(false)
+    expect(seen.some((e) => e.type === 'tool_started')).toBe(true) // started 在门前已发
+
+    ctl.resume()
+    const events = await eventsPromise
+    // 全序列有序：started 在 output 前、done 收尾
+    const types = events.map((e) => e.type)
+    expect(types.indexOf('tool_started')).toBeLessThan(types.indexOf('tool_output'))
+    expect(types.at(-1)).toBe('done')
+  })
+
+  it('turn/end 未同步则不发 done', async () => {
+    const ctl = controllableLog()
+    ctl.allow(1) // step/start 门放行，turn/end 门挂起
+    const { callModel } = modelScript([endTurn('答案')])
+    const seen: AgentEvent[] = []
+    const done = (async () => {
+      for await (const e of runLoop({ request: REQUEST, callModel, tools: [], log: ctl.log })) {
+        seen.push(e)
+      }
+    })()
+
+    await until(() => ctl.syncCount() >= 2) // turn/end 门 sync 已请求
+    expect(seen.some((e) => e.type === 'done')).toBe(false)
+
+    ctl.resume()
+    await done
+    expect(seen.at(-1)).toMatchObject({ type: 'done' })
+  })
+
+  it('sync 失败：报 storage_error 含最后确认 seq，不发 done，后续调用 0 次', async () => {
+    const ctl = controllableLog()
+    ctl.allow(1) // step/start 门成功后失败
+    const { callModel, requests } = modelScript([
+      [finishWith('tool_use', [toolUseBlock('C1')])],
+      endTurn('答案'),
+    ])
+    const tool = fakeTool()
+    const eventsPromise = collect(runLoop({ request: REQUEST, callModel, tools: [tool], log: ctl.log }))
+    await until(() => ctl.syncCount() >= 1)
+    ctl.failAt(1) // 已确认到第 1 条
+
+    ctl.resume()
+    const events = await eventsPromise
+    const storageError = events.find((e) => e.type === 'error' && e.kind === 'storage_error')
+    expect(storageError).toBeDefined()
+    if (storageError?.type === 'error') {
+      expect(storageError.message).toContain('第 1 条')
+    }
+    expect(events.some((e) => e.type === 'done')).toBe(false)
+    expect(tool.executeCalls.length).toBe(0) // 停调用：工具 never 执行
+    expect(requests.length).toBe(1) // 后续模型请求 0 次
+    // 不补写虚假记录：turn/end 只有内存里真实发生的（completed 不存在——连终局都没写）
+    expect(ctl.log.events.filter((e) => e.type === 'turn/end').length).toBe(0)
+  })
+
+  it('完成路径全放行时行为与内存日志一致（门控不改变正常语义）', async () => {
+    const ctl = controllableLog() // 缺省全放行
+    const { callModel } = modelScript([endTurn('答案')])
+    const events = await collect(runLoop({ request: REQUEST, callModel, tools: [], log: ctl.log }))
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+    expect(ctl.log.events.filter((e) => e.type === 'turn/end')[0]).toMatchObject({ status: 'completed' })
   })
 })
