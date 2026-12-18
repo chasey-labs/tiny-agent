@@ -58,7 +58,8 @@ export const chatProxy =
     const streamDialect = dialect === 'anthropic' ? streamDeepSeekAnthropic : streamDeepSeekOpenAi
     const agentEvents: AsyncGenerator<AgentEvent, void, void> = runLoop({
       request: body,
-      callModel: (requestBody) => streamDialect(requestBody, deps),
+      callModel: (requestBody, signal) =>
+        streamDialect(requestBody, { ...deps, ...(signal !== undefined ? { signal } : {}) }),
       tools: [createWebFetchTool(deps)],
       signal: controller.signal,
     })

@@ -38,12 +38,24 @@ export type LoopTool = {
   schema: unknown
   /** 执行前校验参数：返回 null 表示有效，否则为原因——原因会回传给模型让它自我修正 */
   validate: (input: unknown) => string | null
-  /** 真正执行。抛异常不外泄：loop 捕获后归一为工具失败结果回传（取消除外） */
-  execute: (call: ToolCall) => Promise<ToolResult>
+  /** 真正执行。抛异常不外泄：loop 捕获后归一为工具失败结果回传（取消除外）。
+      signal 是本轮的取消信号：执行中应感知它并尽快退出——被取消不是工具失败 */
+  execute: (call: ToolCall, signal?: AbortSignal) => Promise<ToolResult>
 }
 
-/** 模型调用入口：吃组装好的 provider 无关输入。适配层只做协议转换，没有内容裁量权 */
-export type ModelCaller = (input: ModelInput) => AsyncGenerator<ModelEvent, void, void>
+/** 模型调用入口：吃组装好的 provider 无关输入。适配层只做协议转换，没有内容裁量权。
+    signal 由 loop 逐次传递（本轮取消信号）：取消必须能中止在飞请求——
+    壳在闭包里捕获自己的信号是巧合正确，turn 拥有取消时只有逐次传递才必然正确 */
+export type ModelCaller = (input: ModelInput, signal?: AbortSignal) => AsyncGenerator<ModelEvent, void, void>
+
+/**
+ * 阶段通报：loop 在【发起】风险操作前同步调用——不是事后通知。
+ * model_request=即将请求模型；tool_exec=即将执行该调用。
+ * 消费者是 runTurn 的内存快照：取消期间能定位到具体的步与调用号
+ */
+export type LoopPhase =
+  | { kind: 'model_request'; stepId: number }
+  | { kind: 'tool_exec'; stepId: number; callId: string }
 
 export type LoopDeps = {
   /** 原始请求体（model/messages/max_tokens/…）。tools 字段被核心覆盖——不接受调用方替换工具定义 */
@@ -58,11 +70,55 @@ export type LoopDeps = {
   turnId?: string
   /** 会话日志：多轮连续性由调用方持有同一实例达成。缺省时每轮自配（事件仍落账但不可取回） */
   log?: SessionLog
+  /** 阶段通报钩子（可选）：runTurn 用来维护内存快照，见 LoopPhase */
+  onPhase?: (phase: LoopPhase) => void
 }
 
 const DEFAULT_MAX_STEPS = 10
 
 const invalid = (message: string): AgentEvent => ({ type: 'error', kind: 'invalid', message })
+
+const cancelled = (message: string): AgentEvent => ({ type: 'error', kind: 'cancelled', message })
+
+/**
+ * 取消配平：本轮 assistant/message 声明的每个 tool_use 都必须有结果。
+ * 取消让执行中途停摆，留下的缺口不补会让下一轮 buildContext 以配对腐败
+ * 永远拒绝请求——这不是记录整洁，是恢复能力的组成部分：
+ *   有 tool/start 无 result → unknown：副作用可能已发生，结局不明，禁止盲目重跑
+ *   连 start 都没有          → not_started：从未执行，无副作用
+ * 回传文本是写给未来的模型的（下一轮会从日志重建它），必须自描述。
+ */
+function reconcileToolPairing(log: SessionLog, sessionId: string, turnId: string): void {
+  const turnEvents = log.events.filter((e) => e.turnId === turnId)
+  const toolUses: { stepId: number; callId: string; name: string }[] = []
+  for (const e of turnEvents) {
+    if (e.type !== 'assistant/message') {continue}
+    for (const block of e.message.content) {
+      if (block.type === 'tool_use') {
+        toolUses.push({ stepId: e.stepId, callId: block.id, name: block.name })
+      }
+    }
+  }
+  for (const use of toolUses) {
+    const hasResult = turnEvents.some((e) => e.type === 'tool/result' && e.callId === use.callId)
+    if (hasResult) {continue}
+    const hasStart = turnEvents.some((e) => e.type === 'tool/start' && e.callId === use.callId)
+    log.append({
+      type: 'tool/result',
+      sessionId,
+      turnId,
+      stepId: use.stepId,
+      callId: use.callId,
+      name: use.name,
+      content: hasStart
+        ? '工具结局不明：执行途中本轮被取消。副作用可能已发生，重跑前必须先核对'
+        : '工具未执行：本轮在它开始前已取消，没有任何副作用',
+      isError: true,
+      durationMs: 0,
+      state: hasStart ? 'unknown' : 'not_started',
+    })
+  }
+}
 
 /** usage 跨步相加：数值键求和，其余键舍弃（明细类嵌套对象不是总量语义） */
 function addUsage(acc: Record<string, number>, stepUsage: unknown): void {
@@ -113,6 +169,7 @@ export async function* runLoop({
   sessionId,
   turnId,
   log,
+  onPhase,
 }: LoopDeps): AsyncGenerator<AgentEvent, void, void> {
   const sid = sessionId ?? crypto.randomUUID()
   const tid = turnId ?? crypto.randomUUID()
@@ -139,6 +196,26 @@ export async function* runLoop({
     theLog.append({ type: 'turn/end', sessionId: sid, turnId: tid, status: 'failed', error: { kind, message } })
   }
 
+  // ── 取消收官：恰好一次，不发 done ──
+  // 配平（补 not_started/unknown）先于 turn/end——它们是同一轮记录的一部分。
+  // 收尾不使用已取消的信号：这些落账是内存写，未来的 fsync（#25）也不得走被取消的通道
+  const CANCEL_MESSAGE = '本轮已被停止'
+  const finalizeCancel = (): void => {
+    reconcileToolPairing(theLog, sid, tid)
+    theLog.append({
+      type: 'turn/end',
+      sessionId: sid,
+      turnId: tid,
+      status: 'interrupted',
+      error: { kind: 'cancelled', message: CANCEL_MESSAGE },
+    })
+  }
+  /** 取消检查点的统一形态：落账 + 事件。调用后必须立即 return */
+  const cancelCheckpoint = (): AgentEvent => {
+    finalizeCancel()
+    return cancelled(CANCEL_MESSAGE)
+  }
+
   for (let step = 1; step <= maxSteps; step++) {
     const stepStartEvent = theLog.append({
       type: 'step/start',
@@ -155,6 +232,12 @@ export async function* runLoop({
     // ── 上下文组装：每步从事件日志重建，不维护可变的 messages ──
     // 这是「日志即唯一真相源」闭环的地方：模型看到的一切都能从记录复算，
     // 也意味着配对腐败（历史缺结果）会在这里拦住请求，而不是发给上游撞协议错误
+    // 停点【准备请求模型】：取消发生在两步之间时在这里收口，后续调用 0 次
+    if (signal?.aborted) {
+      yield cancelCheckpoint()
+      return
+    }
+    onPhase?.({ kind: 'model_request', stepId: step })
     if (stepStartEvent.type !== 'step/start') {throw new Error('unreachable')}
     const built = buildContext(theLog.events, stepStartEvent)
     if (!built.ok) {
@@ -172,7 +255,7 @@ export async function* runLoop({
     // 文本/思考增量实时透传给 UI（不攒批——滴速是产品价值）；
     // usage 只记最后一次（步内累计语义）；finish 到来即步终。
     // 注意此时还不能执行任何工具：参数流式分片，finish 之前不完整
-    for await (const event of callModel(built.input)) {
+    for await (const event of callModel(built.input, signal)) {
       switch (event.type) {
         case 'text_delta':
           if (firstTextMs === null && event.text !== '') {
@@ -205,6 +288,12 @@ export async function* runLoop({
     }
     if (failed) {return}
     if (!finish) {
+      // 停点【模型生成中】：适配层感知取消后静默收场，流自然终止——
+      // 先看取消再看断流，因果三分（用户停止/模型断流/进程中断）在这里分流
+      if (signal?.aborted) {
+        yield cancelCheckpoint()
+        return
+      }
       const message = '模型事件流不完整结束'
       failTurn('interrupted', message)
       yield { type: 'error', kind: 'interrupted', message }
@@ -235,6 +324,12 @@ export async function* runLoop({
     // max_tokens/refusal/未知=明确失败。「模型结束 ≠ 任务完成」是这里的核心戒律
     const stopReason = finish.stopReason
     if (stopReason === 'end_turn') {
+      // 停点【提交答案前】：取消先于结束记录写入则中断胜出；
+      // 反过来 append 一旦执行，裁决不再改——竞速规则就是这么简单
+      if (signal?.aborted) {
+        yield cancelCheckpoint()
+        return
+      }
       theLog.append({
         type: 'turn/end',
         sessionId: sid,
@@ -273,13 +368,22 @@ export async function* runLoop({
       return
     }
 
+    // 停点【工具执行前】：取消发生在这里则整批不启动（配平补 not_started）
+    if (signal?.aborted) {
+      yield cancelCheckpoint()
+      return
+    }
     // 从完整助手消息中提取本批调用（tool_use.id 即 callId，与结果配对全靠它）
     const calls = finish.message.content.filter((b): b is ToolUseBlock => b.type === 'tool_use')
-    yield* executeBatch(calls, tools, signal, { log: theLog, sessionId: sid, turnId: tid, stepId: step })
+    yield* executeBatch(calls, tools, signal, { log: theLog, sessionId: sid, turnId: tid, stepId: step }, onPhase)
     // 闭环合拢不靠手动拼消息：助手消息与工具结果都已落账（assistant/message、
     // tool/result），下一步的 buildContext 会从日志把它们重建进上下文——
     // 这同时保证回传给模型的就是记录里的，一字不差（缓存前缀不破）
-    if (signal?.aborted) {return} // 取消不收尾为成功或失败——B3 会完善中断记录
+    // 批执行中被取消：在这里收口（在飞调用的缺口由配平补 unknown/not_started）
+    if (signal?.aborted) {
+      yield cancelCheckpoint()
+      return
+    }
   }
 }
 
@@ -302,7 +406,8 @@ async function* executeBatch(
   calls: ToolUseBlock[],
   tools: LoopTool[],
   signal: AbortSignal | undefined,
-  ctx: BatchContext
+  ctx: BatchContext,
+  onPhase?: (phase: LoopPhase) => void
 ): AsyncGenerator<AgentEvent, void, void> {
   const { log, sessionId, turnId, stepId } = ctx
 
@@ -339,6 +444,8 @@ async function* executeBatch(
   // 每一项的真实结局。串行而非并行：v1 工具少且有副作用，保序执行让
   // 事件日志与现实严格一致；并行是 D 组性能票的事
   for (const call of calls) {
+    // 停点【两次工具之间】：取消后不再启动新调用——未启动项由配平补 not_started
+    if (signal?.aborted) {return}
     const tool = tools.find((t) => t.name === call.name)
     if (!tool) {continue} // 整批校验已保证存在
     log.append({
@@ -351,12 +458,15 @@ async function* executeBatch(
       input: call.input,
     })
     yield { type: 'tool_started', callId: call.id, name: call.name, input: call.input }
+    onPhase?.({ kind: 'tool_exec', stepId, callId: call.id })
     const toolStart = performance.now()
     let result: ToolResult
     try {
-      result = await tool.execute({ id: call.id, name: call.name, input: call.input })
+      result = await tool.execute({ id: call.id, name: call.name, input: call.input }, signal)
     } catch (err) {
-      if (signal?.aborted) {throw err} // 整轮取消不是工具失败，向上传
+      // 停点【工具运行中】：执行感知取消而抛出——不落 result（结局不明是诚实的，
+      // 配平会补 unknown），本函数返回后由 loop 的取消检查点收官
+      if (signal?.aborted) {return}
       result = { content: `工具执行异常：${err instanceof Error ? err.message : String(err)}`, isError: true }
     }
     const durationMs = performance.now() - toolStart

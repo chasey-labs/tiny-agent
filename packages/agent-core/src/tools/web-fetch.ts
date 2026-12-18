@@ -7,7 +7,6 @@ export type WebFetchDeps = {
   apiKey: string
   upstreamOrigin?: string
   fetchImpl?: typeof fetch
-  signal?: AbortSignal
 }
 
 const DEFAULT_UPSTREAM = 'https://api.deepseek.com'
@@ -67,14 +66,15 @@ export function createWebFetchTool({
   apiKey,
   upstreamOrigin = DEFAULT_UPSTREAM,
   fetchImpl = fetch,
-  signal,
 }: WebFetchDeps): LoopTool {
   return {
     name: 'web_fetch',
     schema: webFetchSchema,
     validate: validateUrl,
-    async execute({ input }) {
+    async execute({ input }, signal) {
       const url = (input as { url: string }).url // loop 已整批校验过
+      // signal 来自 loop 的逐次执行传递（本轮取消信号），不在构造时捕获——
+      // 取消通道的唯一真相源是 execute 参数，构造期无信号可捕
       const combined = signal
         ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
         : AbortSignal.timeout(FETCH_TIMEOUT_MS)

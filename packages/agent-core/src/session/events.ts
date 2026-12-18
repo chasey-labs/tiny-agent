@@ -55,6 +55,9 @@ export type SessionEvent =
       truncated?: boolean
       originalBytes?: number
       modelBytes?: number
+      /** 配平标记：仅取消收官的补齐结果。not_started=从未执行；unknown=已开始但结局不明。
+          缺省=正常结局。机器可读因为 UI 要区分两者（C7），编码进 content 是糊弄 */
+      state?: 'not_started' | 'unknown'
     })
   | (Base & {
       type: 'turn/end'
