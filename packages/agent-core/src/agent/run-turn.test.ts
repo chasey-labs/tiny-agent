@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import { runTurn, type TurnHandle } from './run-turn.js'
+import { createControllableLog, until } from '../session/controllable.js'
 import type { LoopTool, ToolCall, ToolResult } from './loop.js'
 
 const finishWith = (stopReason: string, content: ContentBlock[]): ModelEvent => ({
@@ -224,10 +225,12 @@ describe('runTurn 取消的边界与配平规则', () => {
     expect(events.some((e) => e.type === 'error' && e.kind === 'cancelled')).toBe(true)
     expect(endRecords(handle).length).toBe(1)
     expect(endRecords(handle)[0]).toMatchObject({ status: 'interrupted' })
-    // 时序真相（探针实证）：async generator 首次推进是同步的——runTurn() 返回前
-    // 第一步请求已发出，「取消先于启动」结构上不存在（句柄还没有，轮已启动）。
-    // 真正的保证是取消不被漏接：第一步在飞但收尾正确，后续调用 0 次
-    expect(requests.length).toBe(1)
+    // 时序真相（#26 修正版）：loop 的首个 await 是首次 sync 而非模型请求——
+    // 闸后取消复查让「取消先于首次 sync 完成」收口为 0 次模型请求：
+    // 等待同步结果、接收事实保留、按取消路径记 interrupted、不再调用模型。
+    // （#24 时期的「第一步请求已同步发出」在 #25 引入门控后就已不是事实，
+    //  只是当时闸后缺一道复查，行为残留为仍进一次 callModel——#26 实测确认的漏洞）
+    expect(requests.length).toBe(0)
   })
 
   it('取消后同一会话可接受新问题：配平让下一轮上下文组装不死于腐败', async () => {
@@ -378,15 +381,111 @@ describe('runTurn 内存快照与竞速规则', () => {
 
   it('信号确实穿到模型与工具：取消通道不是闭包巧合', async () => {
     const hold = gate()
-    const { callModel, signals } = modelScript([
+    const { callModel, requests, signals } = modelScript([
       (signal) => abortAwareStream([finishWith('end_turn', [{ type: 'text', text: 'x' }])], signal, { index: -1, gate: hold.promise }),
     ])
     const handle = runTurn({ request: REQUEST, callModel, tools: [] })
+    // 取消落在模型在飞时（requests 变 1 是请求已发出的同步证据）——
+    // 闸后复查之后取消才会落到在飞请求上，这正是本条要验的穿透路径
+    await until(() => requests.length === 1)
     handle.cancel()
     hold.open()
     await handle.outcome
 
     expect(signals.length).toBe(1)
     expect(signals[0]?.aborted).toBe(true) // 模型收到的就是本轮信号
+  })
+})
+
+// ── #26 验收：接收确证与终局投影 ────────────────────────────────
+// accepted 是持久化事实（首次 sync 成功 ⟺ turn/start 落盘），不是注册表事实；
+// outcome 只投影本轮且 seq ≤ durableSeq 的终态——两个已实测串味案例在此钉死
+
+describe('runTurn 接收确证（accepted）', () => {
+  it('正常运行：accepted 在首次 sync 成功处解决，早于终局', async () => {
+    const { callModel } = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: 'x' }])])])
+    const handle = runTurn({ request: REQUEST, callModel, tools: [] })
+    await handle.accepted // 不拒即接收
+    const outcome = await handle.outcome
+    expect(outcome).toMatchObject({ status: 'completed' })
+  })
+
+  it('首次 sync 失败：accepted 拒绝、模型 0 调用、outcome 是 storage_error——未接收 ⟹ 零副作用', async () => {
+    const ctl = createControllableLog()
+    ctl.allow(0) // 首次 sync 即挂起
+    const { callModel, requests } = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: 'x' }])])])
+    const handle = runTurn({ request: REQUEST, callModel, tools: [], log: ctl.log })
+
+    await until(() => ctl.syncCount() >= 1) // sync 已在途
+    ctl.failAt(0) // 首次同步失败
+
+    await expect(handle.accepted).rejects.toThrow(/未被接收/)
+    const outcome = await handle.outcome
+    expect(outcome).toMatchObject({ status: 'storage_error', durableSeq: 0 })
+    expect(requests.length).toBe(0) // 零副作用：模型从未被调用，同号重验安全
+  })
+
+  it('取消发生在首次 sync 在途时：等待同步结果，接收成立、记 interrupted、模型 0 调用', async () => {
+    const ctl = createControllableLog()
+    ctl.allow(0) // 首次 sync 挂起——取消将落在在途期间
+    const { callModel, requests } = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: 'x' }])])])
+    const handle = runTurn({ request: REQUEST, callModel, tools: [], log: ctl.log })
+
+    await until(() => ctl.syncCount() >= 1) // sync 在途
+    handle.cancel() // 取消发生在首次 sync 完成前
+    ctl.resume() // 同步放行：等待同步结果而不是强拆
+
+    await handle.accepted // 接收事实保留（turn/start 已落盘）
+    const outcome = await handle.outcome
+    expect(outcome).toMatchObject({ status: 'interrupted', kind: 'cancelled' })
+    expect(requests.length).toBe(0) // 闸后复查收口：不再调用模型
+  })
+})
+
+describe('runTurn 终局投影纪律', () => {
+  it('T2 首刷失败不串回 T1 的答案（issue #26 实测案例一）', async () => {
+    const ctl = createControllableLog() // 默认全放行
+    const t1Model = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: 'T1 的答案' }])])])
+    const t1 = runTurn({ request: REQUEST, callModel: t1Model.callModel, tools: [], log: ctl.log })
+    await expect(t1.outcome).resolves.toMatchObject({ status: 'completed', answer: 'T1 的答案' })
+
+    // T1 完成后存储坏掉：T2 首刷失败——旧实现会拿整份日志最后的 turn/end（T1 的）冒充 T2 终局
+    ctl.failAt(ctl.log.lastSeq)
+    const t2Model = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: 'T2 的答案' }])])])
+    const t2 = runTurn({ request: REQUEST, callModel: t2Model.callModel, tools: [], log: ctl.log })
+    const outcome2 = await t2.outcome
+
+    expect(outcome2.status).toBe('storage_error') // 独立终态：不回退上一轮、不伪装 interrupted
+    expect(outcome2).not.toMatchObject({ answer: 'T1 的答案' })
+    expect(t2Model.requests.length).toBe(0)
+    // T1 的终局不受污染：按 turnId 过滤的投影各管各的
+    await expect(t1.outcome).resolves.toMatchObject({ status: 'completed' })
+  })
+
+  it('turn/end 的 sync 失败则不能报 completed（issue #26 实测案例二）', async () => {
+    const ctl = createControllableLog()
+    ctl.allow(1) // 模型闸放行；turn/end 闸挂起
+    const { callModel } = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: '未保存的答案' }])])])
+    const handle = runTurn({ request: REQUEST, callModel, tools: [], log: ctl.log })
+
+    await until(() => ctl.syncCount() >= 2) // turn/end 的 sync 已在途
+    ctl.failAt(ctl.log.durableSeq) // 终态同步失败：答案写了但没存上
+
+    const outcome = await handle.outcome
+    expect(outcome.status).toBe('storage_error') // 不能拿未确认保存的答案报 completed
+    expect(outcome).not.toMatchObject({ status: 'completed' })
+    if (outcome.status === 'storage_error') {
+      // durableSeq 冻结在失败前：turn/start+step/start 已确认，turn/end 没有
+      expect(outcome.durableSeq).toBe(2)
+    }
+  })
+
+  it('同轮重验不依赖 outcome：durableSeq 让调用方能判断哪些记录肯定还在', async () => {
+    const ctl = createControllableLog()
+    const { callModel } = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: 'x' }])])])
+    const handle = runTurn({ request: REQUEST, callModel, tools: [], log: ctl.log })
+    await handle.outcome
+    // 正常完成后 durableSeq 追平：全部记录确认持久
+    expect(handle.log.durableSeq).toBe(handle.log.lastSeq)
   })
 })

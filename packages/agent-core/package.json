@@ -10,18 +10,22 @@
     "./agent/run-turn": "./src/agent/run-turn.ts",
     "./session/events": "./src/session/events.ts",
     "./session/memory": "./src/session/memory.ts",
-    "./session/jsonl": "./src/session/jsonl.ts"
+    "./session/jsonl": "./src/session/jsonl.ts",
+    "./session/session": "./src/session/session.ts",
+    "./session/lock": "./src/session/lock.ts"
   },
   "scripts": {
     "type": "tsc -p tsconfig.json",
     "test": "vitest run"
   },
   "dependencies": {
+    "@tiny-agent/provider": "workspace:*",
     "@tiny-agent/shared": "workspace:*",
-    "@tiny-agent/provider": "workspace:*"
+    "fs-native-extensions": "1.6.0"
   },
   "devDependencies": {
     "@types/node": "~22.20.8",
+    "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vitest": "^5.1.2"
   }

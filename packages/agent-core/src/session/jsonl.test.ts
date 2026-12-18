@@ -1,10 +1,10 @@
 // jsonl.test.ts - JSONL 持久化日志验收：临时目录真磁盘 + 注入 IO 模拟失败/暂停
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseEventLine } from './events.js'
-import { createJsonlLog, type JsonlLog } from './jsonl.js'
+import { createJsonlLog, scanJsonl, type JsonlLog } from './jsonl.js'
 import { StorageError } from './memory.js'
 
 const TURN = { sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', turnId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }
@@ -20,6 +20,8 @@ async function tempDir(): Promise<string> {
 afterEach(async () => {
   for (const dir of dirs.splice(0)) {await rm(dir, { recursive: true, force: true })}
 })
+
+const fileOf = (dir: string) => join(dir, 'sessions', `${TURN.sessionId}.jsonl`)
 
 const lines = async (log: JsonlLog): Promise<string[]> =>
   (await readFile(log.filePath, 'utf8')).split('\n').filter((l) => l.trim() !== '')
@@ -161,5 +163,96 @@ describe('jsonl 跨实例续写', () => {
 
     const all = (await lines(second)).map((l) => parseEventLine(l))
     expect(all.map((e) => e?.seq)).toEqual([1, 2]) // 全文连续无碰撞
+  })
+})
+
+describe('jsonl 开卷纪律（#26）：无法确认历史 ≠ 没有历史', () => {
+  it('文件不存在是合法的空历史（唯一真缺席）；空文件同理', async () => {
+    const dir = await tempDir()
+    const scan = await scanJsonl(fileOf(dir))
+    expect(scan).toMatchObject({ kind: 'clean', events: [] })
+  })
+
+  it('尾部不是完整行（撕裂写）→ untrusted，且拒绝打开写入', async () => {
+    const dir = await tempDir()
+    const first = await createJsonlLog({ dir, sessionId: TURN.sessionId })
+    first.append(turnStart())
+    await first.sync()
+    await first.close()
+    // 模拟崩溃半途的撕裂写：完整行后追加 40 字节残片
+    await appendFile(fileOf(dir), '{"v":1,"seq":2,"typ')
+
+    const scan = await scanJsonl(fileOf(dir))
+    expect(scan.kind).toBe('untrusted')
+    // 拒绝新写：把「没读全」当「没发生」会让同号轮次执行两次
+    await expect(createJsonlLog({ dir, sessionId: TURN.sessionId })).rejects.toThrow(/拒绝写入/)
+  })
+
+  it('坏行（解析失败/版本不符）→ untrusted', async () => {
+    const dir = await tempDir()
+    const first = await createJsonlLog({ dir, sessionId: TURN.sessionId })
+    first.append(turnStart())
+    await first.sync()
+    await first.close()
+    await appendFile(fileOf(dir), '这不是 JSON\n')
+
+    expect((await scanJsonl(fileOf(dir))).kind).toBe('untrusted')
+  })
+
+  it('seq 跳号 → untrusted：有记录丢失的历史不能作为查重依据', async () => {
+    const dir = await tempDir()
+    const first = await createJsonlLog({ dir, sessionId: TURN.sessionId })
+    first.append(turnStart())
+    await first.sync()
+    await first.close()
+    // 手工追加一行 seq=3（跳过 2）
+    const line = JSON.stringify({ v: 1, type: 'turn/end', ...TURN, seq: 3, ts: new Date().toISOString(), status: 'completed', answer: 'x' })
+    await appendFile(fileOf(dir), `${line}\n`)
+
+    const scan = await scanJsonl(fileOf(dir))
+    expect(scan).toMatchObject({ kind: 'untrusted' })
+    await expect(createJsonlLog({ dir, sessionId: TURN.sessionId })).rejects.toThrow(/拒绝写入/)
+  })
+
+  it('干净历史重开续写不受影响（开卷纪律不冤枉好文件）', async () => {
+    const dir = await tempDir()
+    const first = await createJsonlLog({ dir, sessionId: TURN.sessionId })
+    first.append(turnStart())
+    await first.sync()
+    await first.close()
+
+    const scan = await scanJsonl(fileOf(dir))
+    expect(scan.kind).toBe('clean')
+    const second = await createJsonlLog({ dir, sessionId: TURN.sessionId }) // 不抛即通过
+    await second.close()
+  })
+})
+
+describe('jsonl 关闭语义（#26 写权释放路径）', () => {
+  it('close 后 append/sync 拒绝（写权释放后的写入是编程错误）', async () => {
+    const dir = await tempDir()
+    const log = await createJsonlLog({ dir, sessionId: TURN.sessionId })
+    log.append(turnStart())
+    await log.sync()
+    await log.close()
+
+    expect(() => log.append(turnStart())).toThrow(/已关闭/)
+    await expect(log.sync()).rejects.toThrow(/已关闭/)
+    await log.close() // 幂等
+  })
+
+  it('close 放弃未 sync 的 pending：它们从未确认持久，放弃不等于丢失', async () => {
+    const dir = await tempDir()
+    const log = await createJsonlLog({ dir, sessionId: TURN.sessionId })
+    log.append(turnStart())
+    await log.sync() // 第一条落盘
+    log.append({ type: 'turn/end', ...TURN, status: 'completed', answer: 'x' }) // 未 sync
+    await log.close()
+
+    const scan = await scanJsonl(fileOf(dir))
+    expect(scan.kind).toBe('clean')
+    if (scan.kind === 'clean') {
+      expect(scan.events.length).toBe(1) // 只有确认持久的那条在盘上
+    }
   })
 })
