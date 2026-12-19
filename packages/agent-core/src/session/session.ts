@@ -29,7 +29,10 @@ import { isValidId, type SessionEvent } from './events.js'
 import { createJsonlLog, scanJsonl, type JsonlIo } from './jsonl.js'
 import { tryAcquireWriteLock, type WriteLock } from './lock.js'
 
-/** 提交应答的判别联合：宿主控制面的回答，不是轮次内的失败（不进 AgentEvent 错误闭集） */
+/** 提交应答的判别联合：宿主控制面的回答，不是轮次内的失败（不进 AgentEvent 错误闭集）。
+    注意 duplicate_turn 只承诺「不再执行同一轮」——它不是成功回执：
+    原轮可能 completed/failed/interrupted，甚至是 storage_error 或未收官现场。
+    原 Run 自己报告的终局（含 storage_error）是权威，不被任何后续的只读查询覆盖 */
 export type Submission =
   | { kind: 'accepted'; turn: SessionTurn }
   | { kind: 'duplicate_turn'; turnId: string }
@@ -47,6 +50,7 @@ export type SessionTurn = {
 }
 
 /** 只读查询的轮次投影：重发者的「查原轮」通道。
+    终态种类表示「读到了相应记录」，不承诺该记录已确认持久（见 query 的契约说明）。
     unfinished 不区分还在跑/崩溃/暂停——那是 #27 恢复要细化的事 */
 export type QueriedTurn =
   | { kind: 'unknown' }
@@ -304,6 +308,12 @@ export function createSessionStore(deps: SessionStoreDeps): {
     }
   }
 
+  // query 只读当前可见且通过校验的日志前缀。completed/failed/interrupted 表示
+  // 读到了相应的 turn/end——不保证这条记录已确认持久化（写者的 fsync 状态
+  // 跨进程不可知，读者也不应为此占锁/补同步：实测两条路都走不通——
+  // 查询持写锁会把空闲会话的新提交 busy 掉；同步与读取之间又存在竞态窗口。
+  // 持久性确认是恢复（#27）的语义，不是查询的职责）。
+  // 查询不占用会话写锁，不同步、不修复，也不启动执行
   const query = async (sessionId: string, turnId: string): Promise<QueriedTurn> => {
     if (!isValidId(sessionId) || !isValidId(turnId)) {
       throw new SubmitError('invalid', 'sessionId/turnId 须为带连字符的小写 UUID v4')
