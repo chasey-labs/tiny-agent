@@ -2,6 +2,7 @@
 // holder：带可控 io 的提交者——首次 fsync 卡住并 IPC 报到，等放行令；用于精确复现
 //   「接收在飞」「收官在飞」窗口。全程上报模型调用次数（进程外计数器）
 // probe：一次性普通提交——结果以 JSON 打印 stdout 供父进程判定
+import { open } from 'node:fs/promises'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import type { JsonlIo } from './jsonl.js'
 import { createSessionStore } from './session.js'
@@ -38,6 +39,7 @@ if (mode === 'holder') {
     }
   })
   const io: JsonlIo = {
+    open: (p) => open(p, 'a'),
     write: (h, d) => h.write(d),
     fsync: async (h) => {
       send({ phase: 'fsync-inflight' })

@@ -9,8 +9,13 @@ const tsxLoader = new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.
 
 export type Child = {
   readonly proc: ChildProcess
-  readonly pid: number
-  /** 进程退出即解决（exit 事件在内核关闭全部 fd 之后触发——放锁已完成） */
+  /** spawn 同步失败时为 undefined——绝不能用 -1 兜底：
+      POSIX kill(-1) 会向同 UID 的几乎全部进程发信号，清理路径必须先验有效性 */
+  readonly pid: number | undefined
+  /** spawn 失败即拒绝（error 事件）；比 waitPhase 超时更快暴露派生问题 */
+  readonly spawnError: Promise<Error>
+  /** 进程收口即解决：exit（正常/被杀）或 close（spawn 失败）——
+      spawn 失败只发 error/close 不发 exit，只听 exit 会永远悬挂 */
   readonly exited: Promise<void>
   stdout: string
   /** 全部已到达 IPC 消息的缓冲——waitPhase 先查缓冲再等未来，
@@ -27,13 +32,23 @@ export function spawnChild(entryUrl: URL, args: string[], ipc: boolean): Child {
     ['--import', tsxLoader, fileURLToPath(entryUrl), ...args],
     { stdio },
   )
+  let spawned!: (err: Error) => void
+  const spawnError = new Promise<Error>((resolve) => {
+    spawned = resolve
+  })
+  spawnError.catch(() => {}) // 不消费的调用方不该被 unhandled rejection 误伤
   const child: Child = {
     proc,
-    pid: proc.pid ?? -1,
-    exited: new Promise((resolve) => proc.on('exit', () => resolve())),
+    pid: proc.pid,
+    spawnError,
+    exited: new Promise((resolve) => {
+      proc.on('exit', () => resolve())
+      proc.on('close', () => resolve()) // spawn 失败的路径：error 之后只有 close
+    }),
     stdout: '',
     messages: [],
   }
+  proc.once('error', (err) => spawned(err))
   proc.stdout?.on('data', (d) => { child.stdout += String(d) })
   proc.on('message', (msg) => child.messages.push(msg as Record<string, unknown>))
   return child
@@ -61,4 +76,21 @@ export async function tryInChild(entryUrl: URL, lockPath: string): Promise<boole
   await child.exited
   const line = child.stdout.trim().split('\n').pop() ?? '{}'
   return (JSON.parse(line) as { acquired: boolean }).acquired
+}
+
+/** 清理路径的唯一合法杀法：pid 无效（spawn 失败）则什么都不做——
+    宁可漏杀一个测试子进程，也绝不对未确认的 pid 发信号 */
+export async function killChild(child: Child): Promise<void> {
+  if (typeof child.pid === 'number' && child.pid > 0) {
+    try { process.kill(child.pid, 'SIGKILL') } catch { /* 已退出 */ }
+  }
+  await child.exited
+}
+
+/** 向子进程发任意信号（SIGSTOP/SIGCONT/SIGKILL）：pid 无效则静默拒绝——
+    测试流程中先经 waitPhase 确认存活的调用点，失败意味着 spawn 早已出问题 */
+export function signalChild(child: Child, signal: NodeJS.Signals): void {
+  if (typeof child.pid === 'number' && child.pid > 0) {
+    try { process.kill(child.pid, signal) } catch { /* 已退出 */ }
+  }
 }

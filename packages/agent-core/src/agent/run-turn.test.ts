@@ -480,6 +480,32 @@ describe('runTurn 终局投影纪律', () => {
     }
   })
 
+
+  it('跨会话同 turnId：S2 首刷失败不串回 S1 的终局（review-gate V8 回归）', async () => {
+    const ctl = createControllableLog()
+    const sharedTurnId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const s1Model = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: 'S1 的答案' }])])])
+    const s1 = runTurn({
+      request: REQUEST, callModel: s1Model.callModel, tools: [], log: ctl.log,
+      sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', turnId: sharedTurnId,
+    })
+    await expect(s1.outcome).resolves.toMatchObject({ status: 'completed', answer: 'S1 的答案' })
+
+    // 另一会话复用同一日志、恰好同 turnId：S2 首刷失败——
+    // 投影少了 sessionId 过滤就会把 S1 的 completed 当 S2 的终局报出去
+    ctl.failAt(ctl.log.lastSeq)
+    const s2Model = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: 'S2 的答案' }])])])
+    const s2 = runTurn({
+      request: REQUEST, callModel: s2Model.callModel, tools: [], log: ctl.log,
+      sessionId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', turnId: sharedTurnId,
+    })
+    const outcome2 = await s2.outcome
+
+    expect(outcome2.status).toBe('storage_error')
+    expect(outcome2).not.toMatchObject({ answer: 'S1 的答案' })
+    expect(s2Model.requests.length).toBe(0)
+  })
+
   it('同轮重验不依赖 outcome：durableSeq 让调用方能判断哪些记录肯定还在', async () => {
     const ctl = createControllableLog()
     const { callModel } = modelScript([instantStream([finishWith('end_turn', [{ type: 'text', text: 'x' }])])])

@@ -15,13 +15,18 @@ import type { FileHandle } from 'node:fs/promises'
 import { parseEventLine, serializeEvent, type NewSessionEvent, type SessionEvent } from './events.js'
 import { StorageError, type SessionLog } from './memory.js'
 
-/** 可注入的 IO 边界：测试用可控实现模拟暂停/失败，生产用真实磁盘 */
+/** 可注入的 IO 边界：测试用可控实现模拟暂停/失败/短写，生产用真实磁盘。
+    write 必须回报实际落盘字节数——FileHandle.write 合法短写，
+    字节不计数，撕裂写入会被当成完整持久化（验收实测：40B 短写 + fsync 成功
+    照样回 accepted，是把没存上的 turn/start 说成存上了） */
 export type JsonlIo = {
-  write: (handle: FileHandle, data: string) => Promise<unknown>
+  open: (filePath: string) => Promise<FileHandle>
+  write: (handle: FileHandle, data: Buffer) => Promise<{ bytesWritten: number }>
   fsync: (handle: FileHandle) => Promise<unknown>
 }
 
 const realIo: JsonlIo = {
+  open: (filePath) => open(filePath, 'a'),
   write: (handle, data) => handle.write(data),
   fsync: (handle) => handle.sync(),
 }
@@ -45,9 +50,16 @@ export type JsonlLog = SessionLog & {
   close: () => Promise<void>
 }
 
-/** 开卷扫描判决：clean=完整可信前缀（含真正不存在/空文件）；untrusted=无法确认历史 */
+/** 开卷扫描判决三态：
+    clean=完整可信无缝片（含真正不存在/空文件）
+    torn=可信前缀 + 撕裂尾——尾部未完字节不算数，但前缀是真事实。
+      锁外查重必须用前缀（活动写者的在飞批次常态就是撕裂尾，
+      把暂态撕裂当整份不可信会把已完成轮次误报 busy）；持锁写开则拒绝 torn
+      （锁内不存在合法在飞写者，撕裂只能是前任崩溃残片——修复是 #27 的事）
+    untrusted=完整行损坏/跳号/语义违规/读取失败——无法确认历史 */
 export type LogScan =
   | { kind: 'clean'; events: SessionEvent[] }
+  | { kind: 'torn'; events: SessionEvent[]; trailingBytes: number }
   | { kind: 'untrusted'; reason: string }
 
 /**
@@ -59,7 +71,7 @@ export type LogScan =
  * 注意：clean 不代表「所有轮次都收官」——崩溃半途的轮次是合法 clean 前缀，
  * 怎么对待它是恢复（#27）的语义，不是扫描层的判决
  */
-export async function scanJsonl(filePath: string): Promise<LogScan> {
+export async function scanJsonl(filePath: string, expectedSessionId: string): Promise<LogScan> {
   let content: string
   try {
     content = await readFile(filePath, 'utf8')
@@ -70,21 +82,40 @@ export async function scanJsonl(filePath: string): Promise<LogScan> {
     }
     return { kind: 'untrusted', reason: `日志读取失败：${err instanceof Error ? err.message : String(err)}` }
   }
-  if (content !== '' && !content.endsWith('\n')) {
-    return { kind: 'untrusted', reason: '日志尾部不是完整行（撕裂写）：无法确认历史边界' }
-  }
+
+  // 撕裂尾分离：最后一个换行之后的字节是未完批次——它们不算数也不敢算数，
+  // 但换行之前的完整行仍是可核实的事实（前缀）
+  const lastNewline = content.lastIndexOf('\n')
+  const torn = content !== '' && !content.endsWith('\n')
+  const completePart = torn ? content.slice(0, lastNewline + 1) : content
+  const trailingBytes = torn ? Buffer.byteLength(content.slice(lastNewline + 1), 'utf8') : 0
+
   const events: SessionEvent[] = []
-  for (const line of content.split('\n')) {
+  const openTurns = new Set<string>() // 有 turn/start 在前的轮次——事件的合法宿主
+  for (const line of completePart.split('\n')) {
     if (line.trim() === '') {continue}
     const parsed = parseEventLine(line)
     if (!parsed) {
-      return { kind: 'untrusted', reason: `第 ${events.length + 1} 行解析失败：无法确认历史` }
+      return { kind: 'untrusted', reason: `第 ${events.length + 1} 行解析失败（含语义形状非法）：无法确认历史` }
     }
     if (parsed.seq !== events.length + 1) {
       return { kind: 'untrusted', reason: `seq 不连续（期望 ${events.length + 1}，实为 ${parsed.seq}）：有记录丢失` }
     }
+    if (parsed.sessionId !== expectedSessionId) {
+      return { kind: 'untrusted', reason: `第 ${events.length + 1} 行属于其他会话（${parsed.sessionId}）：文件内容与路径身份不符` }
+    }
+    // 轮次边界：除 turn/start 外的一切事件都必须落在某个已开轮的边界内——
+    // 孤儿事件意味着 start 丢失（或事件是伪造的），seq 按日志只增有序，
+    // start 不可能在后面补票登场。注意反过来不要求轮次收官：
+    // 撕裂尾/崩溃现场的未收官轮是合法前缀，怎么对待它是 #27 的语义
+    if (parsed.type === 'turn/start') {
+      openTurns.add(parsed.turnId)
+    } else if (!openTurns.has(parsed.turnId)) {
+      return { kind: 'untrusted', reason: `第 ${events.length + 1} 行是孤儿事件（turnId ${parsed.turnId} 无在前的 turn/start）：轮次边界腐败` }
+    }
     events.push(parsed)
   }
+  if (torn) {return { kind: 'torn', events, trailingBytes }}
   return { kind: 'clean', events }
 }
 
@@ -99,12 +130,17 @@ export async function createJsonlLog({ dir, sessionId, io = realIo }: JsonlLogDe
   await mkdir(sessionsDir, { recursive: true })
   const filePath = join(sessionsDir, `${sessionId}.jsonl`)
 
-  const scan = await scanJsonl(filePath)
+  const scan = await scanJsonl(filePath, sessionId)
   if (scan.kind === 'untrusted') {
     throw new Error(`拒绝写入：${scan.reason}`)
   }
+  if (scan.kind === 'torn') {
+    // 持锁打开时 torn 只可能是前任写者崩溃的残片（锁内没有合法的在飞写者）。
+    // 截断/隔离是恢复（#27）的语义——本票一切残片都拒绝新写
+    throw new Error(`拒绝写入：日志尾部有 ${scan.trailingBytes} 字节撕裂残片（崩溃现场），恢复之前不在不明现场上施工`)
+  }
   const stored: SessionEvent[] = [...scan.events]
-  const handle = await open(filePath, 'a')
+  const handle = await io.open(filePath)
 
   let pending = '' // 已接受未落盘的行
   let durable = stored.length // 开卷既有的行本就在盘上
@@ -126,11 +162,21 @@ export async function createJsonlLog({ dir, sessionId, io = realIo }: JsonlLogDe
 
   const flush = async (): Promise<void> => {
     if (pending === '') {return}
-    const data = pending
+    const bytes = Buffer.from(pending, 'utf8')
     pending = ''
     let start = performance.now()
     try {
-      await io.write(handle, data)
+      // 短写补写循环：write syscall 合法部分返回（大写/压力/信号中断），
+      // 字节数不核，撕裂批次会被 fsync「确认」成完整持久——那是数据级说谎。
+      // Buffer 切片按字节精确，不会像字符串切片那样劈开多字节字符
+      let offset = 0
+      while (offset < bytes.length) {
+        const res = await io.write(handle, bytes.subarray(offset))
+        if (res.bytesWritten <= 0) {
+          throw new Error('写入零进展：字节数为 0 的 write 在重试下不会自愈')
+        }
+        offset += res.bytesWritten
+      }
     } catch (err) {
       // 写失败：pending 已出队但未必落盘——诚实做法是闩锁失败，
       // 这些事件只在内存视图里，durableSeq 不认它们

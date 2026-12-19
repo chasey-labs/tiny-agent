@@ -103,9 +103,11 @@ const WAIT_POLL_MS = 25
     返回 null 表示被取消——取消只影响等待者自己，够不到持有者 */
 async function awaitAcceptLock(path: string, signal?: AbortSignal): Promise<WriteLock | null> {
   for (;;) {
+    // 先查取消再试锁：唤醒后若顺序颠倒，「取消与锁释放在同一轮询窗口」
+    // 会把已取消的提交判成 duplicate_turn——取消只影响等待者的承诺就破了
+    if (signal?.aborted) {return null}
     const lock = tryAcquireWriteLock(path)
     if (lock) {return lock}
-    if (signal?.aborted) {return null}
     await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS))
   }
 }
@@ -155,6 +157,12 @@ export function createSessionStore(deps: SessionStoreDeps): {
     if (!isValidId(sessionId) || !isValidId(turnId)) {
       throw new SubmitError('invalid', 'sessionId/turnId 须为带连字符的小写 UUID v4，调用方生成，不代填')
     }
+    // 保留键拒绝：model/messages/system 是 store 绑定与 input 的权威，
+    // 静默覆盖会让落账内容与绑定配置脱节还无从察觉；max_tokens 类请求级选项才走 options
+    const reserved = ['model', 'messages', 'system', 'tools'].filter((k) => options !== undefined && k in options)
+    if (reserved.length > 0) {
+      throw new SubmitError('invalid', `options 含保留键（${reserved.join(', ')}）：模型/上下文/工具由 store 绑定，问题由 input 承载`)
+    }
     if (signal?.aborted) {
       throw new SubmitError('cancelled', '提交前已取消：不创建新轮')
     }
@@ -178,9 +186,11 @@ export function createSessionStore(deps: SessionStoreDeps): {
         // 写权繁忙：只读完整、可核实的历史前缀。锁外读取只能判别，永不授权执行。
         // 注意：因为短锁拿到手时接收判定已终局，若原提交接收成功，
         // turn/start 此刻必然在盘上（append-only + 已 fsync）——scan 漏读不成立
-        const scan = await scanJsonl(logPath(dir, sessionId))
+        const scan = await scanJsonl(logPath(dir, sessionId), sessionId)
         acceptLock.release()
-        if (scan.kind === 'clean' && projectTurn(scan.events, turnId).kind !== 'unknown') {
+        if (scan.kind !== 'untrusted' && projectTurn(scan.events, turnId).kind !== 'unknown') {
+          // clean 或 torn 的前缀都是真事实：目标轮 start 在前缀里即是已接收的确证。
+          // torn 尾片里没有可核实的内容——目标不在前缀时缺席不成立，按 busy 报
           return { kind: 'duplicate_turn', turnId }
         }
         // 扫描不可信也报 busy：会话有人持有，损坏由持有者/恢复流程处理，这里读不出事实
@@ -188,11 +198,19 @@ export function createSessionStore(deps: SessionStoreDeps): {
       }
 
       // ── 拿到写锁：必须重新读取并校验日志（不用锁前快照），查整个会话的 turn/start ──
-      const scan = await scanJsonl(logPath(dir, sessionId))
+      const scan = await scanJsonl(logPath(dir, sessionId), sessionId)
       if (scan.kind === 'untrusted') {
         writeLock.release()
         acceptLock.release()
         throw new SubmitError('untrusted_history', `拒绝启动：${scan.reason}`)
+      }
+      if (scan.kind === 'torn') {
+        writeLock.release()
+        acceptLock.release()
+        throw new SubmitError(
+          'untrusted_history',
+          `拒绝启动：日志尾部有 ${scan.trailingBytes} 字节撕裂残片（前任写者崩溃现场），恢复（#27）之前不在不明现场上施工`,
+        )
       }
       if (projectTurn(scan.events, turnId).kind !== 'unknown') {
         // 已有本轮记录：禁止再次执行。重发只定位原轮——duplicate_turn 不等于成功回执，
@@ -217,6 +235,15 @@ export function createSessionStore(deps: SessionStoreDeps): {
 
       // ── 确认是新轮：启动一次 runTurn。写锁所有权随之移交给收尾路径 ──
       const log = await createJsonlLog({ dir, sessionId, ...(io !== undefined ? { io } : {}) })
+      if (signal?.aborted) {
+        // 取消落在开卷窗口内：此刻还未启动 runTurn、未追加任何事件——
+        // 关闭句柄、释放双锁走取消通道，不留接收事实（启动前取消不创建新轮）
+        await log.close().catch(() => {})
+        writeLock.release()
+        writeLock = null
+        acceptLock.release()
+        throw new SubmitError('cancelled', '启动前已取消：不创建新轮')
+      }
       const inner = runTurn({
         request: {
           model,
@@ -281,11 +308,16 @@ export function createSessionStore(deps: SessionStoreDeps): {
     if (!isValidId(sessionId) || !isValidId(turnId)) {
       throw new SubmitError('invalid', 'sessionId/turnId 须为带连字符的小写 UUID v4')
     }
-    const scan = await scanJsonl(logPath(dir, sessionId))
+    const scan = await scanJsonl(logPath(dir, sessionId), sessionId)
     if (scan.kind === 'untrusted') {
       return { kind: 'untrusted', reason: scan.reason }
     }
-    return projectTurn(scan.events, turnId)
+    const projected = projectTurn(scan.events, turnId)
+    if (scan.kind === 'torn' && projected.kind === 'unknown') {
+      // 撕裂尾是不透明的：目标轮的 start 可能就在未完字节里——报 unknown 是假装证实了缺席
+      return { kind: 'untrusted', reason: '日志尾部撕裂：无法确认该轮的缺席' }
+    }
+    return projected
   }
 
   return { submit, query }

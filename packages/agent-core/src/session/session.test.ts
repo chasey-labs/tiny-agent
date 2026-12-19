@@ -1,7 +1,7 @@
 // session.test.ts - #26 验收：每个会话一个写入者，每个已接收的轮次最多启动一次
 // 进程内覆盖协调逻辑矩阵（真实 flock 文件 + 真实 jsonl + 假模型）；
 // 跨进程语义（SIGSTOP/SIGKILL/重启重验）在 session-child 套件
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, open as realOpen, readFile, rm, writeFile } from 'node:fs/promises'
 import { appendFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -39,7 +39,7 @@ function countingModel(answer = '假答案') {
 /** 可控 io：写透传，fsync 按票数放行——卡接收点的唯一确定性方法 */
 function controllableIo() {
   const real = {
-    write: (h: { write: (d: string) => Promise<unknown> }, d: string) => h.write(d),
+    write: (h: { write: (d: Buffer) => Promise<{ bytesWritten: number }> }, d: Buffer) => h.write(d),
     fsync: (h: { sync: () => Promise<unknown> }) => h.sync(),
   }
   let passes = Infinity
@@ -48,8 +48,16 @@ function controllableIo() {
   const waiters: (() => void)[] = []
   const wake = () => { for (const w of waiters.splice(0)) {w()} }
   let writeFailure: Error | null = null
+  let openHeld = false
+  const openWaiters: (() => void)[] = []
   const io: JsonlIo = {
-    write: async (h, d) => {
+    open: async (p) => {
+      if (openHeld) {
+        await new Promise<void>((r) => openWaiters.push(r))
+      }
+      return realOpen(p, 'a')
+    },
+    write: (h, d) => {
       if (writeFailure) {throw writeFailure}
       return real.write(h, d)
     },
@@ -72,6 +80,8 @@ function controllableIo() {
     resume: () => { passes = Infinity; wake() },
     fail: () => { failure = new Error('磁盘满了'); wake() },
     failWrite: () => { writeFailure = new Error('写失败') },
+    holdOpen: () => { openHeld = true },
+    resumeOpen: () => { openHeld = false; for (const w of openWaiters.splice(0)) {w()} },
   }
 }
 
@@ -294,5 +304,143 @@ describe('session 历史保护的拒绝语义', () => {
     expect(dup).toMatchObject({ kind: 'duplicate_turn' })
     // query 如实报告 unfinished
     expect(await store.query(S1, T1)).toMatchObject({ kind: 'unfinished' })
+  })
+})
+
+describe('session 取消窗口（review-gate V4/V5 回归）', () => {
+  it('开窗期取消（写锁已取、createJsonlLog 未返回）→ cancelled，不创建新轮不留接收事实', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    ctl.holdOpen() // open 挂起：submit 卡在 createJsonlLog 开窗期
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+    const controller = new AbortController()
+
+    const pending = store.submit({ sessionId: S1, turnId: T1, input: 'q', signal: controller.signal })
+    await until(() => true, 10) // 让 submit 推进到 open 挂起点（macrotask 冲洗）
+    controller.abort() // 取消落在开窗期
+    ctl.resumeOpen()
+
+    // 启动前取消不创建新轮：走 cancelled 错误通道，不是 accepted+interrupted
+    await expect(pending).rejects.toMatchObject({ reason: 'cancelled' })
+    expect(model.requests.length).toBe(0)
+    // 不留接收事实：日志不存在或为空——同号重提交可以干净重验
+    const q = await store.query(S1, T1)
+    expect(q).toMatchObject({ kind: 'unknown' })
+    const retry = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    await retry.outcome
+    expect(model.requests.length).toBe(1) // 重验只执行一次
+  })
+
+  it('同号等待中取消：锁释放竞态不把已取消提交判成 duplicate_turn', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    ctl.allow(0) // A 卡在接收点
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+
+    const submitA = store.submit({ sessionId: S1, turnId: T1, input: 'q' })
+    await until(() => ctl.fsyncCount() >= 1) // A 首次 sync 在途
+    const controller = new AbortController()
+    const submitB = store.submit({ sessionId: S1, turnId: T1, input: 'q', signal: controller.signal })
+    await until(() => true, 30) // B 进入短锁轮询等待
+    controller.abort() // B 在等待中被取消——取消只影响等待者自己
+    ctl.resume() // 随后 A 接收成功、短锁释放——恰是 V5 的竞态窗口
+
+    await expect(submitB).rejects.toMatchObject({ reason: 'cancelled' })
+    const a = await submitA
+    expect(a.kind).toBe('accepted') // 持有者不受等待者取消影响
+    if (a.kind === 'accepted') {await a.turn.outcome}
+    expect(model.requests.length).toBe(1)
+  })
+})
+
+describe('session options 契约（review-gate V9 回归）', () => {
+  it('保留键（model/messages/system/tools）拒绝：权威在 store 绑定与 input', async () => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [] })
+    for (const key of ['model', 'messages', 'system', 'tools']) {
+      await expect(store.submit({ sessionId: S1, turnId: T1, input: 'q', options: { [key]: 'x' } }))
+        .rejects.toMatchObject({ reason: 'invalid' })
+    }
+    expect(model.requests.length).toBe(0)
+  })
+
+  it('非保留键（max_tokens 等）透传入请求，不影响接收', async () => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [] })
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q', options: { max_tokens: 100 } }))
+    await turn.outcome
+    expect(model.requests.length).toBe(1)
+    expect((model.requests[0] as { options?: Record<string, unknown> }).options?.max_tokens).toBe(100)
+    expect((model.requests[0] as { model?: string }).model).toBe('test-model') // 绑定不被覆盖
+  })
+})
+
+describe('session 语义损坏历史（review-gate V3 回归）', () => {
+  it('事件类型一字节损坏 → 新轮拒绝 untrusted_history，同号也不二次执行', async () => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [] })
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    await turn.outcome
+    // 「turn/stort」：JSON 合法、v 正确、seq 连续——但 type 不在闭集
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    const content = await readFile(file, 'utf8')
+    await writeFile(file, content.replace('turn/start', 'turn/stort'))
+
+    await expect(store.submit({ sessionId: S1, turnId: T2, input: 'q2' }))
+      .rejects.toMatchObject({ reason: 'untrusted_history' })
+    // 同号也不是 duplicate_turn 之外的执行——拒绝而绝非重跑
+    await expect(store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+      .rejects.toMatchObject({ reason: 'untrusted_history' })
+    expect(model.requests.length).toBe(1) // 零新增调用：去重被击穿的双跑没有发生
+  })
+})
+
+describe('session 短写故障矩阵（review-gate V7 加码）', () => {
+  /** 内容门控的卡死短写：命中关键字的批次写 40 字节后零进展 */
+  const stuckShortWriteIo = (keyword: string) => {
+    const io: JsonlIo = {
+      open: (p) => realOpen(p, 'a'),
+      write: async (h, d) => {
+        if (d.toString('utf8').includes(keyword)) {
+          const part = d.subarray(0, 40)
+          await h.write(part)
+          return { bytesWritten: 0 } // 写完 40 字节后永远无法继续
+        }
+        return h.write(d)
+      },
+      fsync: (h) => h.sync(),
+    }
+    return io
+  }
+
+  it('首批（turn/start 批次）短写卡死 → 接收失败：模型零调用、零副作用、同号可重验', async () => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: stuckShortWriteIo('turn/start') })
+
+    await expect(store.submit({ sessionId: S1, turnId: T1, input: 'q' })).rejects.toMatchObject({ reason: 'storage' })
+    expect(model.requests.length).toBe(0) // 首刷失败 ⟺ 零副作用，40 字节残片不是接收事实
+
+    // 残片在盘上——重验不是干净的重新接收而是 untrusted 拒绝（崩溃现场归 #27）。
+    // 关键承诺只有一条：模型没有被执行第二次的机会
+    await expect(store.submit({ sessionId: S1, turnId: T1, input: 'q' })).rejects.toMatchObject({ reason: 'untrusted_history' })
+    expect(model.requests.length).toBe(0)
+  })
+
+  it('终批（turn/end 批次）短写卡死 → outcome 报 storage_error 而非 completed', async () => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: stuckShortWriteIo('"type":"turn/end"') })
+
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    const outcome = await turn.outcome
+    // turn/end 写不完整 → durableSeq 不含终态 → 诚实报 storage_error，
+    // 绝不拿没落盘的答案说 completed（评审实测的原缺陷形态）
+    expect(outcome.status).toBe('storage_error')
   })
 })

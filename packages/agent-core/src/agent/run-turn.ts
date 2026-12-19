@@ -183,13 +183,14 @@ export function runTurn(deps: LoopDeps): TurnHandle {
   })()
 
   // 终局裁决 = 本轮 turn/end 记录的投影。三条投影纪律（#26 实测两个串味案例倒逼）：
-  //   只认本轮 turnId——共享日志里其他轮的终态与本轮无关（T2 失败不能回退成 T1 的答案）
+  //   只认本轮 (sessionId, turnId)——共享日志里其他轮/其他会话的终态与本轮无关
+  //   （T2 失败不能回退成 T1 的答案；同号异会话的 S1 答案不能串给 S2）
   //   只认 seq ≤ durableSeq——未确认持久的终态等于不存在（turn/end 写了但 sync 失败
   //     不能报 completed，那是拿未保存的答案说谎）
   //   存储失败独立成态——既不回退上一轮也不伪装 interrupted：取消和存储失败是两种终局
   const outcome: Promise<TurnOutcome> = pumpDone.then(() => {
     const end = log.events
-      .filter((e) => e.type === 'turn/end' && e.turnId === tid && e.seq <= log.durableSeq)
+      .filter((e) => e.type === 'turn/end' && e.sessionId === sid && e.turnId === tid && e.seq <= log.durableSeq)
       .at(-1)
     if (end?.type === 'turn/end') {
       if (end.status === 'completed') {

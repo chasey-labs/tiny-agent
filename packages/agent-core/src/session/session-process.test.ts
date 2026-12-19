@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { type Child, spawnChild, waitPhase } from './children.js'
+import { type Child, killChild, signalChild, spawnChild, waitPhase } from './children.js'
 
 const childEntry = new URL('./session.child.ts', import.meta.url)
 
@@ -50,8 +50,7 @@ const pendingFor = async (promise: Promise<unknown>, ms = 150): Promise<boolean>
 
 afterEach(async () => {
   for (const child of children.splice(0)) {
-    try { process.kill(child.pid, 'SIGKILL') } catch { /* 已退出 */ }
-    await child.exited
+    await killChild(child)
   }
   for (const dir of dirs.splice(0)) {await rm(dir, { recursive: true, force: true })}
 })
@@ -84,12 +83,12 @@ describe('session 跨进程：关键并发用例', () => {
     const dir = await tempDir()
     const holder = spawnHolder(dir, S1, T1)
     await waitPhase(holder, 'first-sync-held')
-    process.kill(holder.pid, 'SIGSTOP')
+    signalChild(holder, 'SIGSTOP')
 
     const probe = spawnProbe(dir, S1, T1)
     expect(await pendingFor(probeResult(probe))).toBe(true) // 暂停期间无人能接管
 
-    process.kill(holder.pid, 'SIGCONT')
+    signalChild(holder, 'SIGCONT')
     sendRelease(holder)
     expect((await probeResult(probe))).toMatchObject({ kind: 'duplicate_turn', modelCalls: 0 })
     await waitPhase(holder, 'outcome')
@@ -101,7 +100,7 @@ describe('session 跨进程：死亡与重验', () => {
     const dir = await tempDir()
     const holder = spawnHolder(dir, S1, T1)
     await waitPhase(holder, 'first-sync-held') // write 已完成、fsync 卡住
-    process.kill(holder.pid, 'SIGKILL')
+    signalChild(holder, 'SIGKILL')
     await holder.exited
 
     // 新进程同号重发：完整 turn/start 可读——不能反推 fsync 结局，保守不重复执行
@@ -136,7 +135,7 @@ describe('session 跨进程：死亡与重验', () => {
     const t3 = spawnProbe(dir, S1, '44444444-4444-4444-8444-444444444444')
     expect((await probeResult(t3))).toMatchObject({ kind: 'busy', modelCalls: 0 })
 
-    process.kill(holder.pid, 'SIGKILL')
+    signalChild(holder, 'SIGKILL')
     await holder.exited
   }, 30000)
 })
