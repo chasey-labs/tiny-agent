@@ -94,9 +94,43 @@ export function serializeEvent(event: SessionEvent): string {
   return JSON.stringify({ v: EVENT_LINE_VERSION, ...event })
 }
 
+const EVENT_TYPES = new Set([
+  'turn/start', 'step/start', 'assistant/message', 'tool/start', 'tool/result', 'turn/end',
+])
+
+const TURN_END_STATUSES = new Set(['completed', 'failed', 'interrupted'])
+
+/** 语义形状校验：查重/未收官/终局投影赖以生存的字段必须是真。
+    不是完整 schema 校验（载荷深结构是投影层的解读自由），
+    但事件类型闭集与投影依赖字段一字节损坏都不能放行——
+    「turn/stort」是合法 JSON 但等于历史不存在，拿它当 clean 会让同号被执行两次 */
+function hasEventShape(rec: Record<string, unknown>): boolean {
+  if (typeof rec.type !== 'string' || !EVENT_TYPES.has(rec.type)) {return false}
+  if (typeof rec.sessionId !== 'string' || typeof rec.turnId !== 'string') {return false}
+  switch (rec.type) {
+    case 'turn/start':
+      return typeof rec.input === 'string'
+    case 'step/start':
+      return typeof rec.stepId === 'number' && typeof rec.model === 'string'
+    case 'assistant/message':
+      return typeof rec.stepId === 'number' && typeof rec.stopReason === 'string'
+        && typeof rec.message === 'object' && rec.message !== null
+    case 'tool/start':
+      return typeof rec.stepId === 'number' && typeof rec.callId === 'string' && typeof rec.name === 'string'
+    case 'tool/result':
+      return typeof rec.stepId === 'number' && typeof rec.callId === 'string'
+        && typeof rec.name === 'string' && typeof rec.content === 'string' && typeof rec.isError === 'boolean'
+    case 'turn/end':
+      return typeof rec.status === 'string' && TURN_END_STATUSES.has(rec.status)
+    default:
+      return false
+  }
+}
+
 /**
- * 一行 JSONL → 事件。解析失败/版本不符返回 null——调用方决定
- * 是拒绝整份日志还是跳过（恢复策略的选择权在恢复层，不在格式层）
+ * 一行 JSONL → 事件。解析失败/版本不符/语义形状非法返回 null——调用方决定
+ * 是拒绝整份日志还是跳过（恢复策略的选择权在恢复层，不在格式层）。
+ * 语义校验在这里而非扫描层：线格式层是唯一知道「什么算一个事件」的地方
  */
 export function parseEventLine(line: string): SessionEvent | null {
   let raw: unknown
@@ -108,7 +142,8 @@ export function parseEventLine(line: string): SessionEvent | null {
   if (typeof raw !== 'object' || raw === null) {return null}
   const rec = raw as Record<string, unknown>
   if (rec.v !== EVENT_LINE_VERSION) {return null}
-  if (typeof rec.seq !== 'number' || typeof rec.type !== 'string') {return null}
+  if (typeof rec.seq !== 'number') {return null}
+  if (!hasEventShape(rec)) {return null}
   const { v: _v, ...event } = rec
   void _v
   return event as unknown as SessionEvent

@@ -2,7 +2,8 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentEvent } from '@tiny-agent/shared'
 import { runLoop, type LoopTool, type ToolResult } from './loop.js'
-import { createMemoryLog, StorageError, type SessionLog } from '../session/memory.js'
+import { createMemoryLog } from '../session/memory.js'
+import { createControllableLog as controllableLog, until } from '../session/controllable.js'
 import type { AssistantMessage, ContentBlock, ModelEvent } from '@tiny-agent/provider/types'
 
 async function* eventsOf(list: ModelEvent[]): AsyncGenerator<ModelEvent, void, void> {
@@ -310,7 +311,6 @@ describe('runLoop 会话落账', () => {
   const T1 = '22222222-2222-4222-8222-222222222222'
 
   it('事件序列：turn/start → step/start → assistant/message → tool/* → step2 → turn/end', async () => {
-    const { createMemoryLog } = await import('../session/memory.js')
     const log = createMemoryLog()
     const { callModel } = modelScript([
       [
@@ -343,7 +343,6 @@ describe('runLoop 会话落账', () => {
   })
 
   it('整批校验失败：tool/result 落账但无 tool/start，回传文本与日志一致', async () => {
-    const { createMemoryLog } = await import('../session/memory.js')
     const log = createMemoryLog()
     const { callModel, requests } = modelScript([
       [finishWith('tool_use', [toolUse('C2', 'bad')])],
@@ -362,7 +361,6 @@ describe('runLoop 会话落账', () => {
   })
 
   it('非法 sessionId/turnId：明确报错，不发 done、不落账', async () => {
-    const { createMemoryLog } = await import('../session/memory.js')
     const log = createMemoryLog()
     const { callModel } = modelScript([endTurn('好')])
     const events = await collect(
@@ -374,7 +372,6 @@ describe('runLoop 会话落账', () => {
   })
 
   it('缺省编号时核心自配：合法 UUID v4，事件照常落账', async () => {
-    const { createMemoryLog } = await import('../session/memory.js')
     const log = createMemoryLog()
     const { callModel } = modelScript([endTurn('好')])
     await collect(runLoop({ request: REQUEST, callModel, tools: [fakeTool()], log }))
@@ -387,7 +384,6 @@ describe('runLoop 组装层行为', () => {
   const T1 = '22222222-2222-4222-8222-222222222222'
 
   it('context_limit：只记一次失败，不重试、不发 done、不删历史', async () => {
-    const { createMemoryLog } = await import('../session/memory.js')
     const log = createMemoryLog()
     async function* contextLimitModel(): AsyncGenerator<ModelEvent, void, void> {
       yield { type: 'error', kind: 'context_limit', message: 'prompt is too long: 200000 tokens > 128000 maximum' }
@@ -414,7 +410,6 @@ describe('runLoop 组装层行为', () => {
   })
 
   it('历史配对腐败：组装失败拦住请求，模型一次都没被调用', async () => {
-    const { createMemoryLog } = await import('../session/memory.js')
     const log = createMemoryLog()
     // 预置腐败：上一轮有调用没结果
     log.append({
@@ -447,75 +442,6 @@ describe('runLoop 组装层行为', () => {
 
 // ── #25 门控验收：持久化先于进度 ────────────────────────────────
 // 可控同步日志：allow(n) 之后第 n+1 次 sync 挂起——门控时序由此精确掌控
-
-type SyncControl = {
-  log: SessionLog
-  syncCount: () => number
-  /** 再放行 n 次 sync，之后挂起；挂起中的 sync 由 resume 放行 */
-  allow: (n: number) => void
-  resume: () => void
-  failAt: (durableSeq: number) => void
-}
-
-function controllableLog(): SyncControl {
-  const inner = createMemoryLog()
-  let count = 0
-  let passes = Infinity // 剩余放行次数：每次 sync 消耗 1，归零则挂起
-  let failure: StorageError | null = null
-  const waiters: (() => void)[] = []
-  const wake = (): void => {
-    for (const w of waiters.splice(0)) {w()}
-  }
-  const log: SessionLog = {
-    append: (e) => inner.append(e),
-    get lastSeq() {
-      return inner.lastSeq
-    },
-    get durableSeq() {
-      return inner.durableSeq
-    },
-    get events() {
-      return inner.events
-    },
-    async sync() {
-      count++
-      for (;;) {
-        if (failure) {throw failure}
-        if (passes > 0) {
-          passes--
-          return
-        }
-        await new Promise<void>((resolve) => {
-          waiters.push(resolve)
-        })
-      }
-    },
-  }
-  return {
-    log,
-    syncCount: () => count,
-    allow: (n) => {
-      passes = n
-      wake() // 唤醒已挂起的 sync 重估——「再放行 n 次」的语义
-    },
-    resume: () => {
-      passes = Infinity
-      wake()
-    },
-    failAt: (durableSeq) => {
-      failure = new StorageError('磁盘满了', durableSeq)
-      wake()
-    },
-  }
-}
-
-/** 等条件成立的有限轮询（0ms macrotask 冲洗，非 sleep 等待） */
-async function until(cond: () => boolean, spins = 200): Promise<void> {
-  for (let i = 0; i < spins && !cond(); i++) {
-    await new Promise((r) => setTimeout(r, 0))
-  }
-  if (!cond()) {throw new Error('until 条件超时')}
-}
 
 const toolUseBlock = (id: string): ContentBlock => ({
   type: 'tool_use',

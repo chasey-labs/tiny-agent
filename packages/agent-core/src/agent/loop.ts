@@ -83,6 +83,10 @@ export type LoopDeps = {
   log?: SessionLog
   /** 阶段通报钩子（可选）：runTurn 用来维护内存快照，见 LoopPhase */
   onPhase?: (phase: LoopPhase) => void
+  /** 接收通报（可选，#26）：首次 sync 成功后同步调用一次——
+      此时 turn/start 已确认持久，本轮「被系统接收」成为跨死亡有效的事实。
+      接收是持久化事实而非注册表事实，所以这个钩子只能长在首次 sync 的位置 */
+  onAccepted?: () => void
 }
 
 const DEFAULT_MAX_STEPS = 10
@@ -181,6 +185,7 @@ export async function* runLoop({
   turnId,
   log,
   onPhase,
+  onAccepted,
 }: LoopDeps): AsyncGenerator<AgentEvent, void, void> {
   const sid = sessionId ?? crypto.randomUUID()
   const tid = turnId ?? crypto.randomUUID()
@@ -225,12 +230,19 @@ export async function* runLoop({
   // 返回 null=已确认持久；非 null=storage_error 事件（调用方 yield 后立即 return）。
   // 失败只报一次：首次失败后 loop 立即停，后续闸门不会再被走到
   let storageBroken = false
+  let acceptanceFired = false
   const syncOrReport = async (): Promise<AgentEvent | null> => {
     if (storageBroken) {
       return { type: 'error', kind: 'storage_error', message: '保存失败：存储已处于失败态' }
     }
     try {
       await theLog.sync()
+      if (!acceptanceFired) {
+        // 首次 sync 成功 ⟺ turn/start 确认持久——接收点与闸门位置天然同一（#25 门控
+        // 保证此时模型零调用、工具零执行：未接收 ⟹ 世界上不存在本轮任何副作用）
+        acceptanceFired = true
+        onAccepted?.()
+      }
       return null
     } catch (err) {
       storageBroken = true
@@ -280,6 +292,14 @@ export async function* runLoop({
         yield broken
         return
       }
+    }
+    // 闸门后的取消检查（与工具门同理）：取消若发生在 sync 在途期间，
+    // 没有这一关就会带着已 aborted 的信号进入 callModel（#26 实测确认的漏洞）。
+    // 此时 turn/start 已落盘——接收事实保留，按取消路径记 interrupted，不再调用模型；
+    // 若 sync 本身失败则上面已报 storage_error——存储失败优先于取消，不补写中断
+    if (signal?.aborted) {
+      yield await cancelCheckpoint()
+      return
     }
     onPhase?.({ kind: 'model_request', stepId: step })
     if (stepStartEvent.type !== 'step/start') {throw new Error('unreachable')}
