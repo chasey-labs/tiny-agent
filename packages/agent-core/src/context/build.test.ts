@@ -275,6 +275,41 @@ describe('buildContext 腐败抵抗（预置事件）', () => {
     ])
   })
 
+
+  it('跨步骤复用同一 callId：两步独立配对互不串味（#27 验收①）', () => {
+    const log = createMemoryLog()
+    // 步 1 与步 2 都调 C1，各自有自己的结果——按 (步骤, 调用号) 配对
+    preset(log, [
+      question,
+      assistantWithCall, // 步 1 调 C1
+      { type: 'tool/result', ...baseTurn, stepId: 1, callId: 'C1', name: 'web_fetch', content: '步一结果', isError: false, durationMs: 1 },
+      { ...assistantWithCall, stepId: 2 }, // 步 2 又调 C1
+      { type: 'tool/result', ...baseTurn, stepId: 2, callId: 'C1', name: 'web_fetch', content: '步二结果', isError: false, durationMs: 1 },
+    ])
+    const built = buildContext(log.events, stepSnapshot(log.lastSeq))
+    expect(built.ok).toBe(true)
+    if (!built.ok) {return}
+    // 两轮调用各自配对自己的结果：步 1 配「步一结果」，步 2 配「步二结果」
+    const resultBlocks = built.input.messages
+      .filter((m) => m.role === 'user' && Array.isArray(m.content))
+      .flatMap((m) => (m.content as Array<{ type: string; content?: string }>))
+      .filter((b) => b.type === 'tool_result')
+      .map((b) => b.content)
+    expect(resultBlocks).toEqual(['步一结果', '步二结果'])
+  })
+
+  it('跨步同号腐败检测：步 2 缺结果时，步 1 的结果不顶账——组装拒绝（#27 验收①）', () => {
+    const log = createMemoryLog()
+    preset(log, [
+      question,
+      assistantWithCall, // 步 1 调 C1 且有结果
+      { type: 'tool/result', ...baseTurn, stepId: 1, callId: 'C1', name: 'web_fetch', content: '步一结果', isError: false, durationMs: 1 },
+      { ...assistantWithCall, stepId: 2 }, // 步 2 又调 C1——没有结果（恢复没补的腐败现场）
+    ])
+    const built = buildContext(log.events, stepSnapshot(log.lastSeq))
+    expect(built.ok).toBe(false) // 缺口必须显形：静默顶账会把「没做」当「做了」
+  })
+
   it('孤立问题不回传：零产出的失败轮整个消失，成功轮不受影响', () => {
     const log = createMemoryLog()
     preset(log, [

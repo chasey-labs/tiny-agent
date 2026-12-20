@@ -29,6 +29,7 @@
 // 不补写虚假的成功或中断记录——写盘坏了还拿写盘报告就滑稽了。
 import type { AgentEvent } from '@tiny-agent/shared'
 import { buildContext } from '../context/build.js'
+import { reconcileToolPairing } from '../session/reconcile.js'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import { isValidId } from '../session/events.js'
 import { createMemoryLog, StorageError, type SessionLog } from '../session/memory.js'
@@ -94,46 +95,6 @@ const DEFAULT_MAX_STEPS = 10
 const invalid = (message: string): AgentEvent => ({ type: 'error', kind: 'invalid', message })
 
 const cancelled = (message: string): AgentEvent => ({ type: 'error', kind: 'cancelled', message })
-
-/**
- * 取消配平：本轮 assistant/message 声明的每个 tool_use 都必须有结果。
- * 取消让执行中途停摆，留下的缺口不补会让下一轮 buildContext 以配对腐败
- * 永远拒绝请求——这不是记录整洁，是恢复能力的组成部分：
- *   有 tool/start 无 result → unknown：副作用可能已发生，结局不明，禁止盲目重跑
- *   连 start 都没有          → not_started：从未执行，无副作用
- * 回传文本是写给未来的模型的（下一轮会从日志重建它），必须自描述。
- */
-function reconcileToolPairing(log: SessionLog, sessionId: string, turnId: string): void {
-  const turnEvents = log.events.filter((e) => e.turnId === turnId)
-  const toolUses: { stepId: number; callId: string; name: string }[] = []
-  for (const e of turnEvents) {
-    if (e.type !== 'assistant/message') {continue}
-    for (const block of e.message.content) {
-      if (block.type === 'tool_use') {
-        toolUses.push({ stepId: e.stepId, callId: block.id, name: block.name })
-      }
-    }
-  }
-  for (const use of toolUses) {
-    const hasResult = turnEvents.some((e) => e.type === 'tool/result' && e.callId === use.callId)
-    if (hasResult) {continue}
-    const hasStart = turnEvents.some((e) => e.type === 'tool/start' && e.callId === use.callId)
-    log.append({
-      type: 'tool/result',
-      sessionId,
-      turnId,
-      stepId: use.stepId,
-      callId: use.callId,
-      name: use.name,
-      content: hasStart
-        ? '工具结局不明：执行途中本轮被取消。副作用可能已发生，重跑前必须先核对'
-        : '工具未执行：本轮在它开始前已取消，没有任何副作用',
-      isError: true,
-      durationMs: 0,
-      state: hasStart ? 'unknown' : 'not_started',
-    })
-  }
-}
 
 /** usage 跨步相加：数值键求和，其余键舍弃（明细类嵌套对象不是总量语义） */
 function addUsage(acc: Record<string, number>, stepUsage: unknown): void {
@@ -209,6 +170,7 @@ export async function* runLoop({
 
   /** 整轮失败收官：先落账再发事件 */
   const failTurn = (kind: string, message: string): void => {
+    reconcileToolPairing(theLog, sid, tid, kind === 'step_limit' ? '达到步数上限' : '本轮失败终结')
     theLog.append({ type: 'turn/end', sessionId: sid, turnId: tid, status: 'failed', error: { kind, message } })
   }
 
@@ -217,7 +179,7 @@ export async function* runLoop({
   // 收尾不使用已取消的信号：这些落账是内存写，未来的 fsync（#25）也不得走被取消的通道
   const CANCEL_MESSAGE = '本轮已被停止'
   const finalizeCancel = (): void => {
-    reconcileToolPairing(theLog, sid, tid)
+    reconcileToolPairing(theLog, sid, tid, '用户取消')
     theLog.append({
       type: 'turn/end',
       sessionId: sid,
