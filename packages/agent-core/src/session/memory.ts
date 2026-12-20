@@ -23,12 +23,18 @@ export class SubmitError extends Error {
   }
 }
 
+export type StoragePhase = 'open' | 'write' | 'fsync' | 'publish'
+
 export class StorageError extends Error {
   readonly durableSeq: number
-  constructor(message: string, durableSeq: number) {
-    super(message)
+  /** 失败阶段：写盘/同步/凭据发布/开卷确权——错误通道必须保真，
+      「写进去了没确认」与「连写都没写进去」的恢复含义天差地别（V9b） */
+  readonly phase?: StoragePhase
+  constructor(message: string, durableSeq: number, options?: { cause?: unknown; phase?: StoragePhase }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined)
     this.name = 'StorageError'
     this.durableSeq = durableSeq
+    if (options?.phase !== undefined) {this.phase = options.phase}
   }
 }
 
@@ -45,11 +51,15 @@ export type SessionLog = {
   /** 最后确认持久的 seq：只有它之前的记录保证在存储里。
       内存实现里恒等于 lastSeq */
   readonly durableSeq: number
+  /** 闩锁的存储失败（含阶段与原始异常链）；未失败为 null。
+      暴露给错误通道：上报链不依赖再访问存储（V9b） */
+  readonly failure: StorageError | null
   /** 只读视图，按 seq 有序 */
   readonly events: readonly SessionEvent[]
 }
 
 export function createMemoryLog(): SessionLog {
+  // 内存实现无失败态：接受即持久
   const stored: SessionEvent[] = []
   return {
     append(event) {
@@ -69,6 +79,9 @@ export function createMemoryLog(): SessionLog {
     },
     get durableSeq() {
       return stored.length
+    },
+    get failure() {
+      return null // 内存实现无失败态
     },
     get events() {
       return stored

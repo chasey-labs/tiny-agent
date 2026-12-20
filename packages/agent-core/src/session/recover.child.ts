@@ -86,6 +86,73 @@ if (mode === 'tool-holder') {
     send({ phase: 'submission-error', message: String(err), modelCalls: model.calls() })
   }
   setInterval(() => {}, 1000) // 生死由父进程决定
+} else if (mode === 'dual-tool-holder') {
+  // 单步双调用：C1 先执行完毕（结果已 sync），C2 的 tool/start 写入被 io 闸门拦停——
+  // 父进程在此 SIGKILL = 「C1 结果保存后、C2 写入前」的精确崩溃时点（评审点名场景）。
+  // 闸门按字节内容匹配：拦的是写本身，C2 连一个字节都没出去
+  const model = (() => {
+    let calls = 0
+    const callModel = (_input: ModelInput): AsyncGenerator<ModelEvent, void, void> => {
+      void _input
+      calls++
+      return (async function* (): AsyncGenerator<ModelEvent, void, void> {
+        if (calls === 1) {
+          yield {
+            type: 'finish', stopReason: 'tool_use',
+            message: {
+              role: 'assistant',
+              content: [
+                { type: 'tool_use', id: 'c-one', name: 'effect-tool', input: {} },
+                { type: 'tool_use', id: 'c-two', name: 'effect-tool', input: {} },
+              ] as ContentBlock[],
+            },
+          }
+        } else {
+          yield {
+            type: 'finish', stopReason: 'end_turn',
+            message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] as ContentBlock[] },
+          }
+        }
+      })()
+    }
+    return { callModel, calls: () => calls }
+  })()
+  const tool: LoopTool = {
+    name: 'effect-tool',
+    schema: {},
+    validate: () => null,
+    execute: async () => {
+      await appendFile(counterFile ?? '', 'effect\n')
+      return { content: 'tool-ok' }
+    },
+  }
+  const io: JsonlIo = {
+    open: (p) => open(p, 'a'),
+    publishCredential: (c, d) => publishCredential(c, d),
+    write: async (h, data) => {
+      // C2 的 tool/start 写入：报到后永阻——放行语义不存在，只有被杀。
+      // 必须按 "callId":"c-two" 匹配：assistant/message 与 C1 start 同批时
+      // 字节里同时有 tool/start 字样和 c-two 的 id（误匹配会把闸门提前整整两步）
+      if (data.includes('tool/start') && data.includes('"callId":"c-two"')) {
+        send({ phase: 'c2-start-write-held' })
+        await new Promise<never>(() => {})
+      }
+      return h.write(data)
+    },
+    fsync: (h) => h.sync(),
+  }
+  const store = createSessionStore({ dir: dir ?? '', model: 'test-model', callModel: model.callModel, tools: [tool], io })
+  try {
+    const submission = await store.submit({ sessionId: sessionId ?? '', turnId: turnId ?? '', input: 'q' })
+    send({ phase: 'submission', kind: submission.kind })
+    if (submission.kind === 'accepted') {
+      const outcome = await submission.turn.outcome
+      send({ phase: 'outcome', status: outcome.status, modelCalls: model.calls() })
+    }
+  } catch (err) {
+    send({ phase: 'submission-error', message: String(err), modelCalls: model.calls() })
+  }
+  setInterval(() => {}, 1000)
 } else if (mode === 'recover-runner' || mode === 'recover-holder') {
   // recover-holder：补缺批的 fsync 在途卡住并报到——父进程在此杀 = 恢复一半再崩
   let firstFsync = true

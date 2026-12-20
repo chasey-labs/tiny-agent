@@ -139,7 +139,7 @@ describe('recover 崩溃恢复', () => {
     const head = turnStart(T1) + stepStart(T1, 0) + assistantMsg(T1, 0, [toolUse('c1')])
     const fillLine = line({
       type: 'tool/result', sessionId: S1, turnId: T1, stepId: 0, callId: 'c1', name: 'bash',
-      content: '工具未执行：本轮在它开始前终结（进程中断），没有任何副作用',
+      content: '工具未执行：本轮在它开始前终结（进程中断），未自动重试，没有任何副作用',
       isError: true, durationMs: 0, state: 'not_started',
     })
     await fixture(dir, head + fillLine)
@@ -175,6 +175,24 @@ describe('recover 崩溃恢复', () => {
     expect(events.filter((e) => e.type === 'turn/end').length).toBe(1)
   })
 
+  it('连续两次撕裂恢复：两次备份都存活不互相覆盖（P1-5）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    const good = turnStart(T1) + stepStart(T1, 0)
+    await fixture(dir, good + '{"v":1,"seq":3,"first-frag')
+    await makeStore(dir).recover(S1)
+    // 第一次恢复收官后再造一次撕裂（模拟新一轮写到一半又崩）
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    const { appendFile } = await import('node:fs/promises')
+    await appendFile(file, '{"v":1,"seq":99,"second-frag')
+    await makeStore(dir).recover(S1)
+
+    const backups = (await readdir(join(dir, 'sessions'))).filter((f) => f.includes('torn-backup'))
+    expect(backups.length).toBe(2) // 两份证据都活着——独占创建不覆盖
+    const contents = await Promise.all(backups.map((b) => readFile(join(dir, 'sessions', b), 'utf8')))
+    expect(contents.sort()).toEqual(['{"v":1,"seq":3,"first-frag', '{"v":1,"seq":99,"second-frag'].sort())
+  })
+
   it('完整坏行：read_only 保留原件，一个字节都不动', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
     seqCounter = 0
@@ -194,11 +212,10 @@ describe('recover 崩溃恢复', () => {
     await fixture(dir, turnStart(T1) + stepStart(T1, 0))
     await mkdir(join(dir, 'sessions', 'locks'), { recursive: true })
     const held = tryAcquireWriteLock(join(dir, 'sessions', 'locks', `${S1}.write.lock`))
-    expect(held).not.toBeNull()
-
+    if (!held) {throw new Error('测试前提失败：锁应当可获取')}
     const verdict = await makeStore(dir).recover(S1)
     expect(verdict.kind).toBe('busy')
-    held!.release()
+    held.release()
 
     // 锁释放后恢复照常
     expect((await makeStore(dir).recover(S1)).kind).toBe('ready')
@@ -225,8 +242,8 @@ describe('recover 崩溃恢复', () => {
 
     await makeStore(dir).recover(S1)
     const credential = await readCredential(dir, S1)
-    expect(credential).not.toBeNull()
-    expect(await verifyCredential(credential!, join(dir, 'sessions', `${S1}.jsonl`))).toBe(true)
+    if (!credential) {throw new Error('凭据应当已补发')}
+    expect(await verifyCredential(credential, join(dir, 'sessions', `${S1}.jsonl`))).toBe(true)
     const q = await makeStore(dir).query(S1, T1)
     expect(q).toMatchObject({ kind: 'completed', confirmed: true })
   })
@@ -252,5 +269,99 @@ describe('recover 崩溃恢复', () => {
     expect(verdict.kind).toBe('ready')
     const files = await readdir(join(dir, 'sessions')).catch(() => [])
     expect(files.filter((f) => f.endsWith('.jsonl')).length).toBe(0)
+  })
+})
+
+describe('凭据冲突（P1-2）：证据互相矛盾时保留现场，不覆盖不施工', () => {
+  /** 造一份有有效凭据的收官日志，然后篡改凭据区内一个字节——哈希矛盾 */
+  async function conflictFixture(dir: string) {
+    seqCounter = 0
+    const content = turnStart(T1) + stepStart(T1, 0) + turnEnd(T1)
+    await fixture(dir, content)
+    // 先正常恢复一次拿到合法凭据（补发路径）
+    expect((await makeStore(dir).recover(S1)).kind).toBe('ready')
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    // 篡改凭据覆盖区内的一个字节：精确落在 input 字段值内——
+    // JSON 解析与语义校验都不受影响（scan 依然 clean），
+    // 唯一的变化是哈希不吻合——这才是凭据对质路径的纯粹复现
+    const bytes = await readFile(file)
+    const inputAt = bytes.indexOf(Buffer.from('"input":"q"'))
+    if (inputAt < 0) {throw new Error('fixture 结构变化：找不到 input 字段')}
+    bytes[inputAt + 9] = 120 // 'q' → 'x'，长度不变的最隐蔽替换
+    await writeFile(file, bytes)
+    // 自控：scan 必须仍然 clean——否则测试绿错了原因
+    const scan = await scanJsonl(file, S1)
+    if (scan.kind !== 'clean') {throw new Error(`篡改意外破坏了 scan：${scan.kind}`)}
+    return file
+  }
+
+  it('query 报 untrusted 而非仅仅 unconfirmed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    await conflictFixture(dir)
+    const q = await makeStore(dir).query(S1, T1)
+    expect(q.kind).toBe('untrusted')
+  })
+
+  it('recover 返回 read_only，日志与凭据一个字节都不动', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    const file = await conflictFixture(dir)
+    const logBefore = await readFile(file)
+    const credBefore = await readFile(join(dir, 'sessions', `${S1}.confirmed.json`))
+
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('read_only')
+    expect(await readFile(file)).toEqual(logBefore)
+    expect(await readFile(join(dir, 'sessions', `${S1}.confirmed.json`))).toEqual(credBefore)
+  })
+
+  it('无冲突的合法凭据不受影响：未篡改时 recover 照常 ready', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    await fixture(dir, turnStart(T1) + stepStart(T1, 0) + turnEnd(T1))
+    expect((await makeStore(dir).recover(S1)).kind).toBe('ready') // 补发凭据
+    expect((await makeStore(dir).recover(S1)).kind).toBe('ready') // 凭据合法——不误判冲突
+  })
+})
+
+describe('配对冲突拦截（P1-4）：矛盾在修改原件前被拦住，提交也不绕过', () => {
+  it('同步同号重复结果 + 末尾残片：read_only，日志/残片/凭据三不动', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    const head = turnStart(T1) + stepStart(T1, 0) + assistantMsg(T1, 0, [toolUse('c1')])
+      + toolStart(T1, 0, 'c1') + toolResult(T1, 0, 'c1')
+    const dup = toolResult(T1, 0, 'c1') // 同一调用的第二条结果——矛盾本体
+    const fragment = '{"v":1,"seq":7,"trailing'
+    await fixture(dir, head + dup + fragment)
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    const before = await readFile(file)
+
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('read_only')
+    expect(verdict).toMatchObject({ reason: expect.stringContaining('重复结果') })
+    // 行号随 seq 报出（seq 连续性已被保证，seq 即行号）
+    expect(verdict).toMatchObject({ reason: expect.stringContaining('第 6 行') })
+    expect(await readFile(file)).toEqual(before) // 残片都没截——矛盾现场完整保留
+  })
+
+  it('已收官轮缺洞（step_limit 旧日志形态）：read_only 不假装 ready', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    const head = turnStart(T1) + stepStart(T1, 0) + assistantMsg(T1, 0, [toolUse('c1')])
+    await fixture(dir, head + turnEnd(T1, 'failed', { answer: undefined, error: { kind: 'step_limit', message: 'x' } }))
+
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('read_only')
+    expect(verdict).toMatchObject({ reason: expect.stringContaining('无结果') })
+  })
+
+  it('submit 同样被拦：矛盾现场上不接受新轮', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    const head = turnStart(T1) + stepStart(T1, 0) + assistantMsg(T1, 0, [toolUse('c1')])
+      + toolStart(T1, 0, 'c1') + toolResult(T1, 0, 'c1') + toolResult(T1, 0, 'c1') + turnEnd(T1)
+    await fixture(dir, head)
+
+    await expect(makeStore(dir).submit({ sessionId: S1, turnId: T2, input: 'new' }))
+      .rejects.toMatchObject({ reason: 'untrusted_history' })
   })
 })

@@ -179,6 +179,7 @@ export function runTurn(deps: LoopDeps): TurnHandle {
       if (!wasAccepted) {
         const rejection = new Error(
           `轮次未被接收：turn/start 从未确认持久（零副作用，同号重验安全）${storageFailure ? `；存储失败：${storageFailure}` : ''}`,
+          log.failure ? { cause: log.failure } : undefined, // 链到闩锁的 StorageError：phase 与原始异常都在（V9b）
         ) as Error & { durableSeq: number }
         rejection.durableSeq = log.durableSeq // 第一手真相：此时日志的确认界就是调用方需要的答案
         acceptReject(rejection)

@@ -130,6 +130,38 @@ describe('recover 跨进程：三时点强杀', () => {
     expect(events.filter((e) => e.type === 'turn/end').length).toBe(1)
   }, 30000)
 
+
+  it('写入前强杀（评审点名回归）：C1 结果后、C2 tool/start 写入前——C1 原样、C2 not_started', async () => {
+    const dir = await tempDir()
+    const counter = join(dir, 'counter.txt')
+    await writeFile(counter, '')
+    const holder = spawn(dir, 'dual-tool-holder', S1, T1, counter, true)
+    await waitPhase(holder, 'c2-start-write-held') // C1 结果已 sync 落盘；C2 连一个字节都没写出去
+    signalChild(holder, 'SIGKILL')
+    await holder.exited
+
+    expect(await counterLines(counter)).toBe(1) // 只有 C1 的效果真实发生
+
+    expect(await recoverOnce(dir, S1, counter)).toMatchObject({ kind: 'ready' })
+    const events = await eventsOf(dir, S1)
+    const results = events.filter((e) => e.type === 'tool/result')
+    expect(results.length).toBe(2)
+    const byCall = (id: string) => results.find((e) => (e as { callId?: string }).callId === id)
+    // C1 原样保留：内容、无配平标记——恢复一个字节没动它
+    expect(byCall('c-one')).toMatchObject({ content: 'tool-ok', isError: false })
+    expect((byCall('c-one') as { state?: string })?.state).toBeUndefined()
+    // C2 补 not_started——无 tool/start 是门控定理：绝未执行
+    expect(byCall('c-two')).toMatchObject({ state: 'not_started', isError: true })
+    // 恢复期间模型/工具新增调用均为 0——计数器不多不少
+    expect(await counterLines(counter)).toBe(1)
+    expect(events.filter((e) => e.type === 'turn/end').length).toBe(1)
+
+    // 二次恢复字节不变
+    const onceBytes = await readFile(join(dir, 'sessions', `${S1}.jsonl`))
+    expect(await recoverOnce(dir, S1, counter)).toMatchObject({ kind: 'ready' })
+    expect(await readFile(join(dir, 'sessions', `${S1}.jsonl`))).toEqual(onceBytes)
+  }, 30000)
+
   it('恢复一半再杀：补缺 sync 在途崩——重入恢复恰好一次收官', async () => {
     const dir = await tempDir()
     const counter = join(dir, 'counter.txt')

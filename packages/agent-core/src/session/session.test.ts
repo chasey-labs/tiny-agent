@@ -521,10 +521,12 @@ describe('session 持久化凭据（#27 验收②：confirmed vs observed）', (
     await t1.outcome
     expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
 
-    // T2 在飞（卡首次 sync）：凭据仍停在 T1——T1 不降级
-    ctl.allow(0)
+    // T2 在飞（卡接收 sync）：凭据仍停在 T1——T1 不降级。
+    // 票数账本（fsync-on-open 后）：T1 空卷无开闸、接收闸 1、终局闸 2；
+    // T2 非空卷开卷确权 3、接收闸 4——放行 1 票让开卷确权通过，接收闸必然挂起
+    ctl.allow(1)
     const t2pending = store.submit({ sessionId: S1, turnId: T2, input: 'q2' })
-    await until(() => ctl.fsyncCount() >= 3) // T1 两闸 + T2 接收闸在途
+    await until(() => ctl.fsyncCount() >= 4) // 开卷确权已消耗，接收闸在途卡住
     expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
 
     ctl.resume()
@@ -582,6 +584,11 @@ describe('session V9b 错误通道', () => {
       expect((err as { cause?: unknown }).cause).toBeDefined()
       // 写失败什么都没存上：durableSeq=0 是确知的值，应该填
       expect((err as { durableSeq?: number }).durableSeq).toBe(0)
+      // 异常链穿透两层包装直抵 StorageError：phase 与原始原因在案（V9b）
+      const rejection = (err as { cause?: unknown }).cause as { cause?: unknown }
+      const storage = rejection?.cause as { phase?: string; cause?: unknown }
+      expect(storage?.phase).toBe('write')
+      expect(storage?.cause).toBeInstanceOf(Error)
     }
   })
 })

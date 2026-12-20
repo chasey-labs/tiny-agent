@@ -328,3 +328,62 @@ describe('buildContext 腐败抵抗（预置事件）', () => {
     expect(built.input.messages).toEqual([{ role: 'user', content: '后来的问题' }])
   })
 })
+
+describe('中断轮历史过滤（P2-build）：未交付的回答不进下一轮上下文', () => {
+  const craft = (list: Record<string, unknown>[]): SessionEvent[] =>
+    list.map((e, i) => ({ v: 1, seq: i + 1, ts: '2025-01-01T00:00:00.000Z', sessionId: S1, ...e }) as unknown as SessionEvent)
+
+  const stepSnap = (turnId: string, cutoff: number) => ({
+    type: 'step/start' as const, v: 1, seq: 0, ts: '', sessionId: S1, turnId, stepId: 0,
+    model: 'm', historyCutoffSeq: cutoff, tools: [], options: {},
+  } as never)
+
+  it('中断的无工具轮：最终回答被过滤，用户问题保留；完成轮对照不过滤', () => {
+    const events = craft([
+      { type: 'turn/start', turnId: T1, input: '第一个问题' },
+      { type: 'step/start', turnId: T1, stepId: 0, model: 'm', historyCutoffSeq: 0, tools: [], options: {} },
+      {
+        type: 'assistant/message', turnId: T1, stepId: 0, stopReason: 'end_turn', durationMs: 1, firstTextMs: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '从未交付给用户的回答' }] },
+      },
+      // turn/end 写到一半被撕裂——恢复判中断收官
+      { type: 'turn/end', turnId: T1, status: 'interrupted', error: { kind: 'process_interrupted', message: 'x' } },
+      { type: 'turn/start', turnId: T2, input: '第二个问题' },
+    ])
+    const built = buildContext(events, stepSnap(T2, events.length))
+    expect(built.ok).toBe(true)
+    if (!built.ok) {return}
+    const text = JSON.stringify(built.input.messages)
+    expect(text).not.toContain('从未交付给用户的回答') // 用户从没见过它——假装说过是说谎
+    expect(text).toContain('第一个问题') // 问题真实问过——保留
+  })
+
+  it('完成轮的回答保留（对照组）；中断轮的配对工具史保留', () => {
+    const events = craft([
+      { type: 'turn/start', turnId: T1, input: '第一个问题' },
+      { type: 'step/start', turnId: T1, stepId: 0, model: 'm', historyCutoffSeq: 0, tools: [], options: {} },
+      {
+        type: 'assistant/message', turnId: T1, stepId: 0, stopReason: 'end_turn', durationMs: 1, firstTextMs: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '交付过的回答' }] },
+      },
+      { type: 'turn/end', turnId: T1, status: 'completed', answer: '交付过的回答' },
+      { type: 'turn/start', turnId: T2, input: '带工具的问题' },
+      { type: 'step/start', turnId: T2, stepId: 0, model: 'm', historyCutoffSeq: 0, tools: [], options: {} },
+      {
+        type: 'assistant/message', turnId: T2, stepId: 0, stopReason: 'tool_use', durationMs: 1, firstTextMs: null,
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'web_fetch', input: { url: 'u' } }] },
+      },
+      { type: 'tool/start', turnId: T2, stepId: 0, callId: 'c1', name: 'web_fetch', input: { url: 'u' } },
+      { type: 'tool/result', turnId: T2, stepId: 0, callId: 'c1', name: 'web_fetch', content: '工具事实结果', isError: false, durationMs: 1, state: 'completed' },
+      // T2 也中断——但工具史是事实不是回答
+      { type: 'turn/end', turnId: T2, status: 'interrupted', error: { kind: 'process_interrupted', message: 'x' } },
+      { type: 'turn/start', turnId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', input: '第三个问题' },
+    ])
+    const built = buildContext(events, stepSnap('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', events.length))
+    expect(built.ok).toBe(true)
+    if (!built.ok) {return}
+    const text = JSON.stringify(built.input.messages)
+    expect(text).toContain('交付过的回答') // 完成轮对照：交付过的保留
+    expect(text).toContain('工具事实结果') // 工具交互是世界上的事实——中断也必须保留
+  })
+})

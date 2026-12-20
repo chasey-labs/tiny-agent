@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import type { FileHandle } from 'node:fs/promises'
 import { parseEventLine, serializeEvent, type NewSessionEvent, type SessionEvent } from './events.js'
 import { hashPrefix, publishCredential, type ConfirmedCredential } from './confirmed.js'
-import { StorageError, type SessionLog } from './memory.js'
+import { StorageError, type StoragePhase, type SessionLog } from './memory.js'
 
 /** 可注入的 IO 边界：测试用可控实现模拟暂停/失败/短写，生产用真实磁盘。
     write 必须回报实际落盘字节数——FileHandle.write 合法短写，
@@ -120,6 +120,37 @@ export async function scanJsonl(filePath: string, expectedSessionId: string): Pr
     }
     events.push(parsed)
   }
+  // ── 配对完整性（P1-4）：既有记录互相矛盾 = 不可信，与撕裂/解析失败同级。
+  // 在截断、补写或发布之前就必须拦住——否则恢复会在矛盾现场上施工，
+  // 提交会绕过到 buildContext 才炸。两种矛盾形态：
+  //   重复结果：同一 (轮次,步骤,调用号) 两条 tool/result——单次执行纪律的尸体
+  //   已收官轮缺洞：turn/end 在案但声明过的 tool_use 无结果——收官承诺与记录不符
+  // 未收官轮的洞合法：那是崩溃现场，恢复会补；取消/恢复路径的补缺都写在收官前 ──
+  const endTurns = new Set(events.filter((e) => e.type === 'turn/end').map((e) => e.turnId))
+  const resultKeys = new Map<string, number>() // key → 首条结果的 seq
+  const useKeys = new Map<string, { seq: number; name: string; turnId: string }>()
+  for (const e of events) {
+    if (e.type === 'tool/result') {
+      const key = `${e.turnId}/${e.stepId}/${e.callId}`
+      const first = resultKeys.get(key)
+      if (first !== undefined) {
+        return { kind: 'untrusted', reason: `第 ${e.seq} 行与第 ${first} 行是同一调用（${e.callId}）的重复结果：单次执行纪律被违反，记录互相矛盾` }
+      }
+      resultKeys.set(key, e.seq)
+    } else if (e.type === 'assistant/message') {
+      for (const block of e.message.content) {
+        if (block.type === 'tool_use') {
+          useKeys.set(`${e.turnId}/${e.stepId}/${block.id}`, { seq: e.seq, name: block.name, turnId: e.turnId })
+        }
+      }
+    }
+  }
+  for (const [key, use] of useKeys) {
+    if (!resultKeys.has(key) && endTurns.has(use.turnId)) {
+      const end = events.find((e) => e.type === 'turn/end' && e.turnId === use.turnId)
+      return { kind: 'untrusted', reason: `第 ${end?.seq ?? '?'} 行收官但工具 ${use.name}（第 ${use.seq} 行声明）无结果：收官承诺与记录矛盾` }
+    }
+  }
   if (torn) {return { kind: 'torn', events, trailingBytes }}
   return { kind: 'clean', events }
 }
@@ -149,6 +180,22 @@ export async function createJsonlLog({ dir, sessionId, io = realIo }: JsonlLogDe
   // 扫描与打开之间文件不会变（调用方持写锁）
   let totalBytes = await stat(filePath).then((s) => s.size, () => 0)
   const handle = await io.open(filePath)
+  if (stored.length > 0) {
+    // fsync-on-open（V9b）：开卷先自确权——durableSeq=既有行数从此是真命题
+    // 而非「按可读行数假装确认过」。fsync 按文件不按写者：前任写者崩在
+    // write/fsync 之间的字节经这次同步才获得持久性证据——确权的是「现在」。
+    // 失败即无法确认历史持久性：抛错拒开比带着谎言写下去诚实
+    try {
+      await io.fsync(handle)
+    } catch (err) {
+      await handle.close().catch(() => {})
+      throw new StorageError(
+        `开卷确权失败：${err instanceof Error ? err.message : String(err)}`,
+        0,
+        { cause: err, phase: 'open' },
+      )
+    }
+  }
 
   let pending = '' // 已接受未落盘的行
   let durable = stored.length // 开卷既有的行本就在盘上
@@ -159,19 +206,41 @@ export async function createJsonlLog({ dir, sessionId, io = realIo }: JsonlLogDe
   // sync 串行化：并发 sync 等前一个完成再校验余量，不叠加 syscall
   let inflight: Promise<void> | null = null
 
-  const latchFailure = (cause: unknown): StorageError => {
+  const latchFailure = (cause: unknown, phase: StoragePhase): StorageError => {
     if (failed) {return failed}
     failed = new StorageError(
-      `会话日志写入失败：${cause instanceof Error ? cause.message : String(cause)}`,
-      durable
+      `会话日志写入失败（${phase}）：${cause instanceof Error ? cause.message : String(cause)}`,
+      durable,
+      { cause, phase },
     )
     return failed
   }
 
   const flush = async (): Promise<void> => {
     if (pending === '') {return}
+    // ── 批次冻结：首个 await 之前钉死本批的全部事实（P1-1）──
+    // bytes/pending 的不变量：pending 的行与 stored[durable..] 一一对应。
+    // 在飞期间的追加进 stored 与新 pending，与这批字节无关——若用活数组
+    // 计算终态或 durable，会把连 write 都没进的事件「确认」进凭据与序号
     const bytes = Buffer.from(pending, 'utf8')
     pending = ''
+    const frozenEnd = stored.length
+    const batchEvents = stored.slice(durable, frozenEnd)
+    const batchTerminal = batchEvents.filter((e) => e.type === 'turn/end').at(-1)
+    // byteBoundary 落在终态行的结束换行之后而非批末：批内终态之后若还有
+    // 记录，它们不在本凭据的声明范围——读者按行边界核对，不能只验前缀摘要
+    let terminalBoundary = 0
+    if (batchTerminal) {
+      let offset = 0
+      for (const e of batchEvents) {
+        const lineEnd = bytes.indexOf(0x0a, offset) + 1 // 一行恰好一个换行结尾（JSON 无内嵌裸换行）
+        if (e.seq === batchTerminal.seq) {
+          terminalBoundary = totalBytes + lineEnd
+          break
+        }
+        offset = lineEnd
+      }
+    }
     let start = performance.now()
     try {
       // 短写补写循环：write syscall 合法部分返回（大写/压力/信号中断），
@@ -188,40 +257,38 @@ export async function createJsonlLog({ dir, sessionId, io = realIo }: JsonlLogDe
     } catch (err) {
       // 写失败：pending 已出队但未必落盘——诚实做法是闩锁失败，
       // 这些事件只在内存视图里，durableSeq 不认它们
-      throw latchFailure(err)
+      throw latchFailure(err, 'write')
     }
     writeMs += performance.now() - start
     start = performance.now()
     try {
       await io.fsync(handle)
     } catch (err) {
-      throw latchFailure(err)
+      throw latchFailure(err, 'fsync')
     }
     syncMs += performance.now() - start
     totalBytes += bytes.length
     // turn/end 持久化凭据：批次含终态时先发布凭据才算 sync 完成——
     // 「发布失败不发 done」由这层保证：凭据缺席时 loop 的 done 闸就是失败的 sync。
-    // byteBoundary=当前文件总字节：turn/end 恒为轮次最后一条记录（终结后无追加），
-    // 即便批内更靠后的内容存在也不影响正确性——验证是按前缀的。
+    // terminalSeq/byteBoundary 都是冻结时刻的事实：在飞期间的追加不属于本批。
     // 凭据只随更新的终态前移：T2 启动不使 T1 降级（append-only 旧字节永不移动）
-    const batchTerminal = stored.slice(durable).filter((e) => e.type === 'turn/end').at(-1)
     if (batchTerminal) {
       try {
         const credential: ConfirmedCredential = {
           v: 1,
           sessionId,
           terminalSeq: batchTerminal.seq,
-          byteBoundary: totalBytes,
-          prefixSha256: await hashPrefix(filePath, totalBytes),
+          byteBoundary: terminalBoundary,
+          prefixSha256: await hashPrefix(filePath, terminalBoundary),
         }
         await io.publishCredential(credential, dir)
       } catch (err) {
         // 发布失败=sync 失败：终态字节虽已 fsync（不回滚、不假装没写），
         // 但「已确认保存」的证据缺席——闩锁如实上报，恢复（#27）会补发凭据
-        throw latchFailure(err)
+        throw latchFailure(err, 'publish')
       }
     }
-    durable = stored.length
+    durable = frozenEnd // 不是 stored.length：在飞期间追加的事件连 write 都没进
   }
 
   const log: JsonlLog = {
@@ -259,6 +326,9 @@ export async function createJsonlLog({ dir, sessionId, io = realIo }: JsonlLogDe
 
     get lastSeq() {
       return stored.length
+    },
+    get failure() {
+      return failed
     },
     get durableSeq() {
       return durable

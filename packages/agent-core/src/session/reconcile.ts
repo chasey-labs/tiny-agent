@@ -42,8 +42,8 @@ export function reconcileToolPairing(log: SessionLog, sessionId: string, turnId:
       callId: use.callId,
       name: use.name,
       content: hasStart
-        ? `工具结局不明：执行途中本轮终结（${cause}）。副作用可能已发生，重跑前必须先核对`
-        : `工具未执行：本轮在它开始前终结（${cause}），没有任何副作用`,
+        ? `工具结局不明：执行途中本轮终结（${cause}），未自动重试。副作用可能已发生，重跑前必须先核对`
+        : `工具未执行：本轮在它开始前终结（${cause}），未自动重试，没有任何副作用`,
       isError: true,
       durationMs: 0,
       state: hasStart ? 'unknown' : 'not_started',

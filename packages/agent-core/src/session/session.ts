@@ -29,7 +29,7 @@ import { isValidId, type SessionEvent } from './events.js'
 import { SubmitError } from './memory.js'
 export { SubmitError }
 import { createJsonlLog, scanJsonl, type JsonlIo } from './jsonl.js'
-import { readCredential, verifyCredential } from './confirmed.js'
+import { checkCredential, readCredential } from './confirmed.js'
 import { tryAcquireWriteLock, type WriteLock } from './lock.js'
 import { recoverSession, type RecoveryVerdict } from './recover.js'
 
@@ -351,8 +351,18 @@ export function createSessionStore(deps: SessionStoreDeps): {
     let confirmed = false
     if (end) {
       const credential = await readCredential(dir, sessionId)
-      if (credential && end.seq <= credential.terminalSeq) {
-        confirmed = await verifyCredential(credential, logPath(dir, sessionId))
+      if (credential) {
+        // 凭据对质（P1-2）：矛盾不是「不确认」而是「不可信」——
+        // 外力动过文件证据链，整份日志的出处存疑，任何答案都是嫌疑
+        try {
+          const check = await checkCredential(credential, logPath(dir, sessionId))
+          if (check === 'conflict') {
+            return { kind: 'untrusted', reason: '持久化凭据与日志原件互相矛盾：文件证据链被外力改动，保留现场待人工裁决' }
+          }
+          confirmed = end.seq <= credential.terminalSeq
+        } catch {
+          // 读取失败是操作问题不是证据结论——降级为 observed 不误报矛盾
+        }
       }
     }
     return { ...projected, confirmed }

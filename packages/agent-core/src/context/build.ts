@@ -47,6 +47,7 @@ type StepChunk = { message?: AssistantMessageEvent; results: ToolResultEvent[] }
 type TurnChunk = {
   input: string
   ended: boolean
+  endStatus?: 'completed' | 'failed' | 'interrupted'
   /** stepId → 该步的消息与结果（按事件顺序自然有序） */
   steps: Map<number, StepChunk>
 }
@@ -68,7 +69,10 @@ export function buildContext(events: readonly SessionEvent[], stepStart: StepSta
       current = { input: event.input, ended: false, steps: new Map() }
       turns.push(current)
     } else if (event.type === 'turn/end') {
-      if (current) {current.ended = true}
+      if (current) {
+        current.ended = true
+        current.endStatus = event.status
+      }
     } else if (!current) {
       continue // 轮外事件（不应存在）不参与组装
     } else if (event.type === 'assistant/message') {
@@ -99,8 +103,6 @@ export function buildContext(events: readonly SessionEvent[], stepStart: StepSta
         return { ok: false, reason: `第 ${stepId} 步有工具结果但无助手消息：历史配对腐败` }
       }
       if (!step.message) {continue}
-      messages.push(step.message.message)
-
       const calls = step.message.message.content.filter(
         (b): b is ToolUseBlock => typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'tool_use'
       )
@@ -108,8 +110,16 @@ export function buildContext(events: readonly SessionEvent[], stepStart: StepSta
         if (step.results.length > 0) {
           return { ok: false, reason: `第 ${stepId} 步的助手消息未调用工具却存在工具结果：历史配对冲突` }
         }
+        // 纯文本步 = 最终回答候选。未交付过滤（P2-build）：非 completed 收官的
+        // 回答从未抵达用户——把它当历史是替用户对模型说谎；问题真实问过保留，
+        // 含工具调用的消息是工作事实不受此过滤
+        if (turn.endStatus === 'completed') {
+          messages.push(step.message.message)
+        }
         continue
       }
+      // 含工具调用的步：工作事实——中断轮也保真放行
+      messages.push(step.message.message)
 
       // 配对校验：每个调用恰好一个结果，每个结果对得上调用——缺一即腐败，阻止请求
       const byCallId = new Map<string, (typeof step.results)[number]>()

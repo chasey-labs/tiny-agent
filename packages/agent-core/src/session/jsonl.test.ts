@@ -405,3 +405,156 @@ describe('jsonl 轮次边界（review-gate V3 加码）', () => {
     expect(scan.kind).toBe('clean') // 只有 turn/start 没有 end——合法 clean
   })
 })
+
+
+describe('jsonl 批次冻结（P1-1：sync 在飞期间的追加不属于本批）', () => {
+  const turnEnd = () => ({ type: 'turn/end' as const, ...TURN, status: 'completed' as const, answer: 'a' })
+
+  it('fsync 在飞时追加的 turn/end：凭据不得认领，durableSeq 不得透支', async () => {
+    const dir = await tempDir()
+    let held = true
+    let releaseFsync!: () => void
+    const gate = new Promise<void>((r) => { releaseFsync = r })
+    let fsyncs = 0
+    const log = await createJsonlLog({
+      dir,
+      sessionId: TURN.sessionId,
+      io: {
+        open: (p: string) => realOpen(p, 'a'),
+        publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
+        write: (h, d) => h.write(d),
+        fsync: async (h) => {
+          fsyncs++
+          if (held) {await gate}
+          return h.sync()
+        },
+      },
+    })
+    // 批 1：3 条普通事件
+    log.append(turnStart())
+    log.append({ type: 'step/start', ...TURN, stepId: 0, model: 'm', historyCutoffSeq: 0, tools: [], options: {} })
+    log.append(turnStart()) // 同号无碍——这只是字节占位，语义校验不是本层职责
+    const first = log.sync() // 在飞：write 完成、fsync 卡住
+    await new Promise((r) => setImmediate(r))
+    // 在飞期间追加 turn/end（第 4 条）——它的字节连 write 都没进
+    log.append(turnEnd())
+    held = false
+    releaseFsync()
+    await first
+
+    // 冻结纪律：批 1 只含前 3 条——durableSeq=3 不是 4；凭据不认领 seq 4
+    expect(log.durableSeq).toBe(3)
+    const { readCredential } = await import('./confirmed.js')
+    const credential = await readCredential(dir, TURN.sessionId)
+    expect(credential).toBeNull() // 本批无终态——turn/end 是下一批的事
+
+    // 第二批 sync：turn/end 此刻才随自己的字节确认
+    await log.sync()
+    expect(log.durableSeq).toBe(4)
+    const after = await readCredential(dir, TURN.sessionId)
+    expect(after).toMatchObject({ terminalSeq: 4 })
+    expect(fsyncs).toBe(2)
+    await log.close()
+  })
+})
+
+describe('凭据写全纪律与行边界核对（P1-3/P1-1 读者侧）', () => {
+  it('writeFully：短写重试补齐，零进展闩锁抛错', async () => {
+    const { writeFully } = await import('./confirmed.js')
+    // 每次只写 1/3 的慢性 writer——最终必须写全
+    const written: Buffer[] = []
+    let calls = 0
+    const bytes = Buffer.from('x'.repeat(90), 'utf8')
+    await writeFully(async (chunk) => {
+      calls++
+      const part = chunk.subarray(0, Math.ceil(chunk.length / 3))
+      written.push(Buffer.from(part))
+      return { bytesWritten: part.length }
+    }, bytes)
+    expect(Buffer.concat(written).toString('utf8')).toBe(bytes.toString('utf8'))
+    expect(calls).toBeGreaterThan(1) // 证明确实走了补写
+
+    // 零进展：第一次后永远返回 0——必须抛错而非死循环
+    let first = true
+    await expect(writeFully(async () => {
+      if (first) {first = false; return { bytesWritten: 10 }}
+      return { bytesWritten: 0 }
+    }, bytes)).rejects.toThrow(/零进展/)
+  })
+
+  it('byteBoundary 指错行：哈希吻合但边界不在终态行尾——不予确认', async () => {
+    const dir = await tempDir()
+    const log = await createJsonlLog({ dir, sessionId: TURN.sessionId })
+    log.append(turnStart())
+    log.append({ type: 'turn/end', ...TURN, status: 'completed', answer: 'a' })
+    log.append(turnStart()) // 终态后还有一行——制造错位空间
+    await log.sync()
+    await log.close()
+
+    const { readCredential, verifyCredential } = await import('./confirmed.js')
+    const good = await readCredential(dir, TURN.sessionId)
+    expect(good).not.toBeNull()
+    expect(await verifyCredential(good!, fileOf(dir))).toBe(true)
+
+    // 伪造一份边界错位凭据：terminalSeq=2 但 byteBoundary 推到第 3 行末尾。
+    // 前缀哈希按错位边界重算——摘要吻合但边界行不是 terminalSeq 本尊
+    const { createHash } = await import('node:crypto')
+    const whole = await readFile(fileOf(dir))
+    const wrongBoundary = whole.length // 第 3 行末
+    const fake = {
+      ...good!,
+      byteBoundary: wrongBoundary,
+      prefixSha256: createHash('sha256').update(whole).digest('hex'),
+    }
+    expect(await verifyCredential(fake, fileOf(dir))).toBe(false)
+  })
+})
+
+describe('开卷确权（V9b）：durableSeq 不复读行数，错误链保真', () => {
+  it('重开非空日志：fsync-on-open 后 durableSeq=行数是真命题；写失败报 phase/cause', async () => {
+    const dir = await tempDir()
+    // 第一段历史：两条确认后再写两条但 fsync 失败——4 行可读只有 2 条真确认
+    const first = await createJsonlLog({ dir, sessionId: TURN.sessionId })
+    first.append(turnStart())
+    first.append({ type: 'step/start', ...TURN, stepId: 0, model: 'm', historyCutoffSeq: 0, tools: [], options: {} })
+    await first.sync()
+    expect(first.durableSeq).toBe(2)
+    const failingIo = {
+      open: (p: string) => realOpen(p, 'a'),
+      publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
+      write: (h: import('node:fs/promises').FileHandle, d: Buffer) => h.write(d),
+      fsync: async () => { throw new Error('EIO: 盘挂了') },
+    }
+    // 借用同一文件重开（前写者视角的延续）——注入 fsync 失败模拟同步失败历史
+    const crashed = await createJsonlLog({ dir, sessionId: TURN.sessionId, io: failingIo }).catch(() => null)
+    // fsync-on-open 自己就失败 ⟹ 拒开（phase=open）——这也是确权纪律的一部分
+    expect(crashed).toBeNull()
+
+    await first.close().catch(() => {})
+    // 正常重开：open 确权发生——durableSeq 直接就是 4，且是 fsync 过的真命题
+    let fsyncs = 0
+    const countingIo = {
+      open: (p: string) => realOpen(p, 'a'),
+      publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
+      write: (h: import('node:fs/promises').FileHandle, d: Buffer) => h.write(d),
+      fsync: async (h: import('node:fs/promises').FileHandle) => { fsyncs++; return h.sync() },
+    }
+    const reopened = await createJsonlLog({ dir, sessionId: TURN.sessionId, io: countingIo })
+    expect(fsyncs).toBe(1) // 开卷确权确实发生了
+    expect(reopened.durableSeq).toBe(2) // 两条既有行——确权后真诚实
+    // 写失败注入：phase/cause/durableSeq 三件套保真
+    const writeFail = {
+      ...countingIo,
+      write: async () => ({ bytesWritten: 0 }),
+    }
+    await reopened.close()
+    const third = await createJsonlLog({ dir, sessionId: TURN.sessionId, io: writeFail })
+    third.append(turnStart())
+    const err = await third.sync().catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(StorageError)
+    expect(err).toMatchObject({ phase: 'write', durableSeq: 2 })
+    expect((err as StorageError).cause).toBeInstanceOf(Error) // 原始异常链在案
+    expect((err as StorageError).message).toContain('零进展')
+    await third.close().catch(() => {})
+  })
+})

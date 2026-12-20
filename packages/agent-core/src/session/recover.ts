@@ -13,14 +13,14 @@
 // 重入扫描时已补的命中配对跳过、缺着的再补（append-only 幂等红利）。
 // 确权纪律（#48 V2 评审归档）：不反推上次同步成功——持锁后自己 fsync
 // 一次面向未来确权，再补发凭据；只凭锁空闲或可读行数确认是假装。
-import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, stat } from 'node:fs/promises'
 import { createJsonlLog, scanJsonl, type JsonlIo } from './jsonl.js'
 import { tryAcquireWriteLock } from './lock.js'
 import { reconcileToolPairing } from './reconcile.js'
-import { hashPrefix, publishCredential, readCredential, verifyCredential } from './confirmed.js'
+import { checkCredential, hashPrefix, publishCredential, readCredential } from './confirmed.js'
 import { isValidId, type SessionEvent } from './events.js'
 import { SubmitError } from './memory.js'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 export type RecoveryVerdict =
   /** 会话可用——不等于原任务成功：原轮永不续跑，interrupted 收官是事实记录。
@@ -56,14 +56,36 @@ async function selfFsync(filePath: string): Promise<void> {
 }
 
 /** 隔离撕裂尾：先按原始字节备份残片（截断是破坏性操作，证据必须留存），
-    再截到最近换行、fsync。半截字节从来不是有效记录——前缀才是真相 */
+    再截到最近换行、fsync。半截字节从来不是有效记录——前缀才是真相。
+    备份纪律（P1-5）：独占创建唯一名（固定时钟/连跑都不能覆盖旧证据），
+    备份文件与所在目录双 sync——目录项不持久，断电后备份等于从未存在；
+    备份失败的任何形态都放弃截断保留原件 */
 async function quarantineTornTail(filePath: string): Promise<void> {
   const bytes = await readFile(filePath)
   const lastNewline = bytes.lastIndexOf(0x0a)
   if (lastNewline === bytes.length - 1) {return} // 恰好整行结尾，无残片
   const fragment = bytes.subarray(lastNewline + 1)
-  const backupPath = `${filePath}.torn-backup-${Date.now()}`
-  await writeFile(backupPath, fragment) // 先备份后截断——顺序不可逆
+
+  let backup: Awaited<ReturnType<typeof open>> | null = null
+  for (let attempt = 0; attempt < 100 && !backup; attempt++) {
+    backup = await open(`${filePath}.torn-backup-${Date.now()}-${process.pid}-${attempt}`, 'wx').catch(() => null)
+  }
+  if (!backup) {
+    throw new Error('无法独占创建残片备份：放弃截断，原件保留')
+  }
+  try {
+    await backup.write(fragment)
+    await backup.sync() // 内容持久
+  } finally {
+    await backup.close()
+  }
+  const dirHandle = await open(dirname(filePath), 'r')
+  try {
+    await dirHandle.sync() // 目录项持久——此后备份的存在不依赖易失页缓存
+  } finally {
+    await dirHandle.close()
+  }
+
   const handle = await open(filePath, 'r+')
   try {
     await handle.truncate(lastNewline + 1)
@@ -99,6 +121,17 @@ export async function recoverSession(deps: RecoverDeps, sessionId: string): Prom
     const scan = await scanJsonl(file, sessionId)
     if (scan.kind === 'untrusted') {
       return { kind: 'read_only', reason: scan.reason }
+    }
+
+    // ── 凭据对质先于一切修改（P1-2）：缺失可补发、有效落后可前移，
+    // 但矛盾是外力改证的痕迹——保留两份证据等人工裁决，
+    // 日志、尾片、凭据一个字节都不动。覆盖矛盾凭据等于销毁证据 ──
+    const existing = await readCredential(dir, sessionId)
+    if (existing) {
+      const check = await checkCredential(existing, file) // IO 错误上抛：操作失败可重试，不误判
+      if (check === 'conflict') {
+        return { kind: 'read_only', reason: '持久化凭据与日志原件互相矛盾：文件证据链被外力改动，保留两份证据待人工裁决' }
+      }
     }
     if (scan.kind === 'clean' && scan.events.length === 0) {
       return { kind: 'ready' } // 会话不存在或空日志——无需恢复，也不多造一个文件
@@ -141,7 +174,7 @@ export async function recoverSession(deps: RecoverDeps, sessionId: string): Prom
         const credential = await readCredential(dir, sessionId)
         const fresh = credential !== null
           && credential.terminalSeq >= terminal
-          && await verifyCredential(credential, file)
+          && await checkCredential(credential, file) === 'valid' // 持锁期间无外力——对质结论在开锁时已定，这里只复核前移性
         if (!fresh) {
           // byteBoundary 取当前文件全长：selfFsync/sync 之后全部字节真持久，
           // 确认界覆盖到最新终态——新凭据是真命题，无论旧凭据曾声称什么

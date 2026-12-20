@@ -192,3 +192,44 @@ describe('事件落账 → 投影重建', () => {
     expect(JSON.stringify(turn)).not.toContain('半句没说完')
   })
 })
+
+describe('跨步同号投影（P2-history）：按 (步骤,调用号) 分别成卡', () => {
+  it('步 1 成功 + 步 2 not_started 同 callId：两张卡各自独立，第一步结果保留', () => {
+    // 手工打造两级事件——跨步复用 callId 是合法协议行为（provider 每轮重新编号）
+    const base = { v: 1, sessionId: S1, turnId: T1, ts: '2025-01-01T00:00:00.000Z' }
+    const events = [
+      { ...base, seq: 1, type: 'turn/start' as const, input: 'q' },
+      { ...base, seq: 2, type: 'step/start' as const, stepId: 0, model: 'm', historyCutoffSeq: 0, tools: [], options: {} },
+      {
+        ...base, seq: 3, type: 'assistant/message' as const, stepId: 0,
+        message: { role: 'assistant' as const, content: [toolUse('c1', 'http://a')] },
+        stopReason: 'tool_use', durationMs: 1, firstTextMs: null,
+      },
+      { ...base, seq: 4, type: 'tool/start' as const, stepId: 0, callId: 'c1', name: 'web_fetch', input: { url: 'http://a' } },
+      { ...base, seq: 5, type: 'tool/result' as const, stepId: 0, callId: 'c1', name: 'web_fetch', content: '第一步的成功结果', isError: false, durationMs: 1, state: 'completed' as const },
+      // 步 2 复用同一 callId——not_started 补缺
+      { ...base, seq: 6, type: 'step/start' as const, stepId: 1, model: 'm', historyCutoffSeq: 0, tools: [], options: {} },
+      {
+        ...base, seq: 7, type: 'assistant/message' as const, stepId: 1,
+        message: { role: 'assistant' as const, content: [toolUse('c1', 'http://b')] },
+        stopReason: 'tool_use', durationMs: 1, firstTextMs: null,
+      },
+      {
+        ...base, seq: 8, type: 'tool/result' as const, stepId: 1, callId: 'c1', name: 'web_fetch',
+        content: '工具未执行：本轮在它开始前终结（进程中断），未自动重试，没有任何副作用', isError: true, durationMs: 0, state: 'not_started' as const,
+      },
+      { ...base, seq: 9, type: 'turn/end' as const, status: 'interrupted' as const, error: { kind: 'process_interrupted', message: 'x' } },
+    ]
+    const views = projectHistory(events as never)
+    expect(views.length).toBe(1)
+    const tools = views[0].items.filter((i) => i.kind === 'tool')
+    // 两张卡：步 1 保留成功结果不被覆盖，步 2 独立成卡展示未执行
+    expect(tools.length).toBe(2)
+    const step1 = tools.find((t) => t.stepId === 0)
+    const step2 = tools.find((t) => t.stepId === 1)
+    expect(step1).toMatchObject({ status: 'done', output: '第一步的成功结果' })
+    expect(step2).toMatchObject({ status: 'error' })
+    expect(step2?.output).toContain('未执行')
+    expect(step2?.output).toContain('未自动重试') // 用户必须知道没有人替它重跑过
+  })
+})

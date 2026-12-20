@@ -36,6 +36,9 @@ export function createControllableLog(): SyncControl {
     get events() {
       return inner.events
     },
+    get failure() {
+      return failure
+    },
     async sync() {
       count++
       for (;;) {
