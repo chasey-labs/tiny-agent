@@ -12,6 +12,8 @@
     "./session/memory": "./src/session/memory.ts",
     "./session/jsonl": "./src/session/jsonl.ts",
     "./session/session": "./src/session/session.ts",
+    "./session/recover": "./src/session/recover.ts",
+    "./session/confirmed": "./src/session/confirmed.ts",
     "./session/lock": "./src/session/lock.ts"
   },
   "scripts": {

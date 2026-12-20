@@ -237,7 +237,7 @@ export function createSessionStore(deps: SessionStoreDeps): {
         acceptLock.release()
         throw new SubmitError(
           'unfinished_history',
-          '拒绝启动新轮：会话里有未收官的轮次（可能是崩溃现场），恢复（#27）之前不在不明现场上施工',
+          '拒绝启动新轮：会话里有未收官的轮次（可能是崩溃现场）——先调 store.recover(sessionId) 收官，不在不明现场上施工',
         )
       }
       if (signal?.aborted) {
