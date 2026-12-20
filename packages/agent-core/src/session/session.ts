@@ -26,9 +26,12 @@ import { runTurn, type TurnHandle, type TurnOutcome } from '../agent/run-turn.js
 import type { LoopTool } from '../agent/loop.js'
 import type { ModelCaller } from '../agent/loop.js'
 import { isValidId, type SessionEvent } from './events.js'
+import { SubmitError } from './memory.js'
+export { SubmitError }
 import { createJsonlLog, scanJsonl, type JsonlIo } from './jsonl.js'
 import { readCredential, verifyCredential } from './confirmed.js'
 import { tryAcquireWriteLock, type WriteLock } from './lock.js'
+import { recoverSession, type RecoveryVerdict } from './recover.js'
 
 /** 提交应答的判别联合：宿主控制面的回答，不是轮次内的失败（不进 AgentEvent 错误闭集）。
     注意 duplicate_turn 只承诺「不再执行同一轮」——它不是成功回执：
@@ -86,23 +89,6 @@ export type SubmitParams = {
   /** 调用方自己的取消信号：启动前取消则不创建新轮；启动后等效于取消本轮——
       语义在接收边界上移位但从不说谎。重发者的信号只影响自己的等待，够不到原轮 */
   signal?: AbortSignal
-}
-
-/** 提交前的取消错误：错误通道的一员（非法编号/存储故障同类） */
-export class SubmitError extends Error {
-  readonly reason: 'cancelled' | 'invalid' | 'storage' | 'untrusted_history' | 'unfinished_history'
-  /** 最后核实的持久序号：只在确知时填写——未知不填 0（0 是有信息的值：什么都没存上） */
-  readonly durableSeq?: number
-  constructor(
-    reason: SubmitError['reason'],
-    message: string,
-    options?: { cause?: unknown; durableSeq?: number },
-  ) {
-    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined)
-    this.name = 'SubmitError'
-    this.reason = reason
-    if (options?.durableSeq !== undefined) {this.durableSeq = options.durableSeq}
-  }
 }
 
 const locksDirOf = (dir: string) => join(dir, 'sessions', 'locks')
@@ -167,6 +153,7 @@ function hasUnfinishedTurn(events: readonly SessionEvent[]): boolean {
 export function createSessionStore(deps: SessionStoreDeps): {
   submit: (params: SubmitParams) => Promise<Submission>
   query: (sessionId: string, turnId: string) => Promise<QueriedTurn>
+  recover: (sessionId: string) => Promise<RecoveryVerdict>
 } {
   const { dir, model, callModel, tools, system, io } = deps
 
@@ -371,5 +358,9 @@ export function createSessionStore(deps: SessionStoreDeps): {
     return { ...projected, confirmed }
   }
 
-  return { submit, query }
+  // recover 不接触模型与工具——它只补记录，执行计数恒为零（验收③的结构保证）
+  const recover = (sessionId: string): Promise<RecoveryVerdict> =>
+    recoverSession({ dir, ...(io ? { io } : {}) }, sessionId)
+
+  return { submit, query, recover }
 }

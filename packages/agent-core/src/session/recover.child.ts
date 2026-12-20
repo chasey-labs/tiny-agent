@@ -1,0 +1,116 @@
+// session/recover.child.ts - 恢复跨进程强杀验收的子进程入口（#27 验收③）
+// tool-holder：带双闸门工具的提交者——工具在效果前/效果后各有一闸，IPC 报到。
+//   父进程选择在哪个报到点 SIGKILL，精确复现崩溃时点：
+//     时点 A（tool-reached 处杀）：tool/start 已落盘、效果未发生 → 计数 0
+//     时点 B（tool-effect-done 处杀）：效果已发生、结果未落盘 → 计数 1
+//   工具效果是进程外计数文件（追加一行）——进程死了证据还在
+// recover-runner：跑一次 store.recover 打印 verdict；io 闸门版可在补缺 sync
+//   在途时卡住（recover-sync-held）——父进程在此杀它复现「恢复一半再崩」
+import { appendFile, open } from 'node:fs/promises'
+import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
+import type { JsonlIo } from './jsonl.js'
+import { publishCredential } from './confirmed.js'
+import { createSessionStore } from './session.js'
+import type { LoopTool } from '../agent/loop.js'
+
+const [mode, dir, sessionId, turnId, counterFile] = process.argv.slice(2)
+
+const send = (msg: Record<string, unknown>) => process.send?.(msg)
+
+/** 双闸门：父进程用 {cmd:'release', gate:N} 逐个放行；不放行就永远阻塞——被杀就是崩在闸上 */
+const gates: Record<number, { released: boolean; waiters: (() => void)[] }> = {
+  1: { released: false, waiters: [] },
+  2: { released: false, waiters: [] },
+}
+process.on('message', (msg) => {
+  const m = msg as { cmd?: string; gate?: number }
+  if (m.cmd === 'release' && typeof m.gate === 'number' && gates[m.gate]) {
+    gates[m.gate].released = true
+    for (const w of gates[m.gate].waiters.splice(0)) {w()}
+  }
+})
+const waitGate = (gate: number): Promise<void> | null =>
+  gates[gate].released ? null : new Promise<void>((r) => gates[gate].waiters.push(r))
+
+/** 单工具轮模型：第一步发 tool_use，第二步（永远到不了的）收尾 */
+function toolTurnModel() {
+  let calls = 0
+  const callModel = (_input: ModelInput): AsyncGenerator<ModelEvent, void, void> => {
+    void _input
+    calls++
+    return (async function* (): AsyncGenerator<ModelEvent, void, void> {
+      if (calls === 1) {
+        yield {
+          type: 'finish', stopReason: 'tool_use',
+          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'call1', name: 'effect-tool', input: {} }] as ContentBlock[] },
+        }
+      } else {
+        yield {
+          type: 'finish', stopReason: 'end_turn',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] as ContentBlock[] },
+        }
+      }
+    })()
+  }
+  return { callModel, calls: () => calls }
+}
+
+if (mode === 'tool-holder') {
+  const model = toolTurnModel()
+  const tool: LoopTool = {
+    name: 'effect-tool',
+    schema: {},
+    validate: () => null,
+    execute: async () => {
+      send({ phase: 'tool-reached' })
+      await waitGate(1)
+      await appendFile(counterFile ?? '', 'effect\n') // 进程外效果证据
+      send({ phase: 'tool-effect-done' })
+      await waitGate(2)
+      return { content: 'tool-ok' }
+    },
+  }
+  const store = createSessionStore({ dir: dir ?? '', model: 'test-model', callModel: model.callModel, tools: [tool] })
+  try {
+    const submission = await store.submit({ sessionId: sessionId ?? '', turnId: turnId ?? '', input: 'q' })
+    send({ phase: 'submission', kind: submission.kind })
+    if (submission.kind === 'accepted') {
+      const outcome = await submission.turn.outcome
+      send({ phase: 'outcome', status: outcome.status, modelCalls: model.calls() })
+    }
+  } catch (err) {
+    send({ phase: 'submission-error', message: String(err), modelCalls: model.calls() })
+  }
+  setInterval(() => {}, 1000) // 生死由父进程决定
+} else if (mode === 'recover-runner' || mode === 'recover-holder') {
+  // recover-holder：补缺批的 fsync 在途卡住并报到——父进程在此杀 = 恢复一半再崩
+  let firstFsync = true
+  const io: JsonlIo | undefined = mode === 'recover-holder'
+    ? {
+        open: (p) => open(p, 'a'),
+        publishCredential: (c, d) => publishCredential(c, d),
+        write: (h, d) => h.write(d),
+        fsync: async (h) => {
+          if (firstFsync) {
+            firstFsync = false
+            send({ phase: 'recover-sync-held' })
+            await new Promise<void>(() => {}) // 永不放行——放行语义不存在，只有被杀
+          }
+          return h.sync()
+        },
+      }
+    : undefined
+  const store = createSessionStore({
+    dir: dir ?? '', model: 'test-model',
+    callModel: toolTurnModel().callModel, tools: [], ...(io ? { io } : {}),
+  })
+  try {
+    const verdict = await store.recover(sessionId ?? '')
+    process.stdout.write(`${JSON.stringify(verdict)}\n`)
+  } catch (err) {
+    process.stdout.write(`${JSON.stringify({ kind: 'error', message: String(err) })}\n`)
+  }
+  if (mode === 'recover-holder') {setInterval(() => {}, 1000)}
+} else {
+  throw new Error(`未知模式: ${mode}`)
+}

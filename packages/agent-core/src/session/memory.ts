@@ -6,6 +6,23 @@ import type { NewSessionEvent, SessionEvent } from './events.js'
 
 /** 存储失败：写盘或同步失败时由日志实现抛出。
     durableSeq 是失败前最后确认的 seq——内存态事实，上报不依赖再次写盘 */
+/** 提交前的取消错误：错误通道的一员（非法编号/存储故障同类） */
+export class SubmitError extends Error {
+  readonly reason: 'cancelled' | 'invalid' | 'storage' | 'untrusted_history' | 'unfinished_history'
+  /** 最后核实的持久序号：只在确知时填写——未知不填 0（0 是有信息的值：什么都没存上） */
+  readonly durableSeq?: number
+  constructor(
+    reason: SubmitError['reason'],
+    message: string,
+    options?: { cause?: unknown; durableSeq?: number },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined)
+    this.name = 'SubmitError'
+    this.reason = reason
+    if (options?.durableSeq !== undefined) {this.durableSeq = options.durableSeq}
+  }
+}
+
 export class StorageError extends Error {
   readonly durableSeq: number
   constructor(message: string, durableSeq: number) {

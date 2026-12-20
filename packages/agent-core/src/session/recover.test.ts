@@ -1,0 +1,256 @@
+// session/recover.test.ts - 恢复本体验收（#27 验收③的单元层）
+// 手法：手工打造崩溃现场（精确到字节的日志文件），调 recover，验证——
+//   补缺形状（not_started=门控定理 / unknown=诚实存疑）、恰好一次收官、
+//   幂等重入、撕裂尾隔离（备份先于截断）、腐败转只读、busy 不猜崩溃、
+//   恢复后 query 终态 confirmed（凭据链完整）
+import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { createSessionStore } from './session.js'
+import { scanJsonl } from './jsonl.js'
+import { tryAcquireWriteLock } from './lock.js'
+import { readCredential, verifyCredential } from './confirmed.js'
+import type { ModelEvent } from '@tiny-agent/provider/types'
+
+const S1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+const T1 = '11111111-1111-4111-8111-111111111111'
+const T2 = '22222222-2222-4222-8222-222222222222'
+
+const ts = '2025-01-01T00:00:00.000Z'
+let seqCounter = 0
+const line = (event: Record<string, unknown>): string =>
+  JSON.stringify({ v: 1, seq: ++seqCounter, ts, ...event }) + '\n'
+
+const turnStart = (turnId: string, input = 'q') =>
+  line({ type: 'turn/start', sessionId: S1, turnId, input })
+const stepStart = (turnId: string, stepId: number) =>
+  line({
+    type: 'step/start', sessionId: S1, turnId, stepId,
+    model: 'm', historyCutoffSeq: 0, tools: [], options: {},
+  })
+const assistantMsg = (turnId: string, stepId: number, blocks: unknown[]) =>
+  line({
+    type: 'assistant/message', sessionId: S1, turnId, stepId,
+    message: { role: 'assistant', content: blocks }, stopReason: 'tool_use', durationMs: 1, firstTextMs: null,
+  })
+const toolUse = (id: string, name = 'bash') => ({ type: 'tool_use', id, name, input: {} })
+const toolStart = (turnId: string, stepId: number, callId: string) =>
+  line({ type: 'tool/start', sessionId: S1, turnId, stepId, callId, name: 'bash' })
+const toolResult = (turnId: string, stepId: number, callId: string) =>
+  line({ type: 'tool/result', sessionId: S1, turnId, stepId, callId, name: 'bash', content: 'ok', isError: false, durationMs: 1, state: 'completed' })
+const turnEnd = (turnId: string, status = 'completed', extra: Record<string, unknown> = {}) =>
+  line({ type: 'turn/end', sessionId: S1, turnId, status, answer: 'ans', ...extra })
+
+async function fixture(dir: string, content: string): Promise<void> {
+  await mkdir(join(dir, 'sessions'), { recursive: true })
+  await writeFile(join(dir, 'sessions', `${S1}.jsonl`), content)
+}
+
+function makeStore(dir: string) {
+  return createSessionStore({
+    dir, model: 'm', tools: [],
+    callModel: async function* (): AsyncGenerator<ModelEvent> {
+      yield { type: 'finish', stopReason: 'end_turn', message: { role: 'assistant', content: [{ type: 'text', text: 'x' }] as never } }
+    },
+  })
+}
+
+async function recoverEvents(dir: string) {
+  const scan = await scanJsonl(join(dir, 'sessions', `${S1}.jsonl`), S1)
+  if (scan.kind === 'untrusted') {throw new Error(`scan untrusted: ${scan.reason}`)}
+  return scan.events
+}
+
+describe('recover 崩溃恢复', () => {
+  it('健康会话：ready 且字节不变（恢复不多造事）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    const content = turnStart(T1) + stepStart(T1, 0) + turnEnd(T1)
+    await fixture(dir, content)
+    const before = (await stat(join(dir, 'sessions', `${S1}.jsonl`))).size
+
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('ready')
+    expect((await stat(join(dir, 'sessions', `${S1}.jsonl`))).size).toBe(before)
+  })
+
+  it('未收官轮无工具：恰好补一条 turn/end(interrupted/process_interrupted)，凭据链确认', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    await fixture(dir, turnStart(T1) + stepStart(T1, 0)) // 崩在首轮中途
+
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('ready')
+
+    const events = await recoverEvents(dir)
+    const ends = events.filter((e) => e.type === 'turn/end' && e.turnId === T1)
+    expect(ends.length).toBe(1)
+    expect(ends[0]).toMatchObject({ status: 'interrupted', error: { kind: 'process_interrupted' } })
+
+    // 凭据链：恢复者自 fsync 后补发——query 该轮 confirmed=true
+    const q = await makeStore(dir).query(S1, T1)
+    expect(q.kind).toBe('interrupted')
+    expect(q).toMatchObject({ confirmed: true })
+  })
+
+  it('缺项标错三级配对：无 tool/start 补 not_started，有 start 无结果补 unknown，已落盘不动', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    const content =
+      turnStart(T1) + stepStart(T1, 0)
+      + assistantMsg(T1, 0, [toolUse('c1'), toolUse('c2'), toolUse('c3')])
+      + toolStart(T1, 0, 'c2')          // c2 开始了没结果 → unknown
+      + toolStart(T1, 0, 'c3') + toolResult(T1, 0, 'c3')  // c3 完整 → 不动
+      // c1 连 start 都没有 → not_started（门控定理：绝未执行）
+    await fixture(dir, content)
+
+    await makeStore(dir).recover(S1)
+    const events = await recoverEvents(dir)
+    const results = events.filter((e): e is Extract<typeof e, { type: 'tool/result' }> =>
+      e.type === 'tool/result' && e.turnId === T1)
+    const byCall = (id: string) => results.find((e) => e.callId === id)
+    expect(byCall('c1')).toMatchObject({ state: 'not_started', isError: true })
+    expect(byCall('c2')).toMatchObject({ state: 'unknown', isError: true })
+    // c3 只有原结果——恢复不多补一条
+    expect(results.filter((e) => e.callId === 'c3').length).toBe(1)
+    expect(byCall('c3')).toMatchObject({ state: 'completed', isError: false })
+  })
+
+  it('幂等重入：连恢复两次字节不变（恰好一次的实证）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    await fixture(dir,
+      turnStart(T1) + stepStart(T1, 0) + assistantMsg(T1, 0, [toolUse('c1')]))
+
+    const store = makeStore(dir)
+    await store.recover(S1)
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    const once = await readFile(file)
+    const again = await store.recover(S1)
+    expect(again.kind).toBe('ready')
+    expect(await readFile(file)).toEqual(once) // 第二次连一个字节都不多
+  })
+
+  it('恢复半截现场重入：已补缺未收官 → 只补收官不多补结果', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    // 手工模拟「前任恢复补了 not_started 但崩在 turn/end 之前」的半截现场
+    const head = turnStart(T1) + stepStart(T1, 0) + assistantMsg(T1, 0, [toolUse('c1')])
+    const fillLine = line({
+      type: 'tool/result', sessionId: S1, turnId: T1, stepId: 0, callId: 'c1', name: 'bash',
+      content: '工具未执行：本轮在它开始前终结（进程中断），没有任何副作用',
+      isError: true, durationMs: 0, state: 'not_started',
+    })
+    await fixture(dir, head + fillLine)
+
+    await makeStore(dir).recover(S1)
+    const events = await recoverEvents(dir)
+    // not_started 结果恰好一条（重入没重复补），turn/end 恰好一条
+    expect(events.filter((e) => e.type === 'tool/result' && (e as { callId?: string }).callId === 'c1').length).toBe(1)
+    expect(events.filter((e) => e.type === 'turn/end' && e.turnId === T1).length).toBe(1)
+  })
+
+  it('撕裂尾：残片按原始字节备份后截断，前缀照常恢复', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    const good = turnStart(T1) + stepStart(T1, 0)
+    const fragment = '{"v":1,"seq":3,"ts":"2025' // 半截字节——写了一半崩了
+    await fixture(dir, good + fragment)
+
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('ready')
+
+    // 原件以完好前缀开头、撕裂字节消失（恢复追加的收官记录在其后）
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    const repaired = await readFile(file, 'utf8')
+    expect(repaired.startsWith(good)).toBe(true)
+    expect(repaired).not.toContain('"seq":3,"ts":"2025')
+    // 备份存在且字节与残片一致——证据留存
+    const backups = (await readdir(join(dir, 'sessions'))).filter((f) => f.includes('torn-backup'))
+    expect(backups.length).toBe(1)
+    expect(await readFile(join(dir, 'sessions', backups[0]), 'utf8')).toBe(fragment)
+    // 恢复照常收官
+    const events = await recoverEvents(dir)
+    expect(events.filter((e) => e.type === 'turn/end').length).toBe(1)
+  })
+
+  it('完整坏行：read_only 保留原件，一个字节都不动', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    const content = turnStart(T1) + '{"v":1,"seq":2,"type":"bogus/full-line"}\n'
+    await fixture(dir, content)
+    const before = await readFile(join(dir, 'sessions', `${S1}.jsonl`))
+
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('read_only')
+    expect(verdict).toMatchObject({ reason: expect.stringContaining('第 2 行') })
+    expect(await readFile(join(dir, 'sessions', `${S1}.jsonl`))).toEqual(before)
+  })
+
+  it('写锁被持有：busy——无窗口持锁只能报 busy，绝不猜崩溃', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    await fixture(dir, turnStart(T1) + stepStart(T1, 0))
+    await mkdir(join(dir, 'sessions', 'locks'), { recursive: true })
+    const held = tryAcquireWriteLock(join(dir, 'sessions', 'locks', `${S1}.write.lock`))
+    expect(held).not.toBeNull()
+
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('busy')
+    held!.release()
+
+    // 锁释放后恢复照常
+    expect((await makeStore(dir).recover(S1)).kind).toBe('ready')
+  })
+
+  it('孤儿事件/跨会话混入：read_only——轮次边界腐败不可修复', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    const head = turnStart(T1)
+    const orphan = line({ type: 'tool/result', sessionId: S1, turnId: T2, stepId: 0, callId: 'x', name: 'bash', content: 'x', isError: false, durationMs: 1, state: 'completed' })
+    await fixture(dir, head + orphan)
+
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('read_only')
+    expect(verdict).toMatchObject({ reason: expect.stringContaining('孤儿') })
+  })
+
+  it('历史终态缺凭据：无收官缺口时也补发（前任崩在 fsync 与发布之间）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    // 完整收官但无凭据文件——模拟崩在 turn/end fsync 之后、发布之前
+    await fixture(dir, turnStart(T1) + stepStart(T1, 0) + turnEnd(T1))
+    expect(await readCredential(dir, S1)).toBeNull()
+
+    await makeStore(dir).recover(S1)
+    const credential = await readCredential(dir, S1)
+    expect(credential).not.toBeNull()
+    expect(await verifyCredential(credential!, join(dir, 'sessions', `${S1}.jsonl`))).toBe(true)
+    const q = await makeStore(dir).query(S1, T1)
+    expect(q).toMatchObject({ kind: 'completed', confirmed: true })
+  })
+
+  it('多轮历史只恢复未收官的那轮：已收官轮不多一条记录', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    seqCounter = 0
+    await fixture(dir,
+      turnStart(T1) + stepStart(T1, 0) + turnEnd(T1)   // T1 完整收官
+      + turnStart(T2) + stepStart(T2, 0))              // T2 崩在中途
+
+    await makeStore(dir).recover(S1)
+    const events = await recoverEvents(dir)
+    expect(events.filter((e) => e.type === 'turn/end' && e.turnId === T1).length).toBe(1)
+    const t2end = events.filter((e) => e.type === 'turn/end' && e.turnId === T2)
+    expect(t2end.length).toBe(1)
+    expect(t2end[0]).toMatchObject({ status: 'interrupted', error: { kind: 'process_interrupted' } })
+  })
+
+  it('不存在的会话：ready 不多造文件', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ta-rec-'))
+    const verdict = await makeStore(dir).recover(S1)
+    expect(verdict.kind).toBe('ready')
+    const files = await readdir(join(dir, 'sessions')).catch(() => [])
+    expect(files.filter((f) => f.endsWith('.jsonl')).length).toBe(0)
+  })
+})
