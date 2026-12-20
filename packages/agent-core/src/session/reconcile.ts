@@ -3,7 +3,7 @@
 // 进程恢复时 recover 补（#27 从日志推断同一个事实）——
 // 因为 #25 门控「tool/start 未落盘不执行」，日志推断与内存知识等价。
 //
-// 配对纪律：严格按 (轮次, 步骤, 调用号) 三级——跨步骤复用同一 callId 时
+// 配对纪律：严格按 (会话, 轮次, 步骤, 调用号)——跨步骤复用同一 callId 时
 // 步间绝不互相顶账（步 1 的结果不能替步 2 的缺口挡枪，否则缺口腐烂在日志里，
 // 下一轮 buildContext 配对腐败，会话永久拒绝请求）。
 //
@@ -16,7 +16,7 @@ import type { SessionLog } from './memory.js'
  *              必须知道这不是成功结果，以及为什么）——「用户取消」「进程中断」「达到步数上限」
  */
 export function reconcileToolPairing(log: SessionLog, sessionId: string, turnId: string, cause: string): void {
-  const turnEvents = log.events.filter((e) => e.turnId === turnId)
+  const turnEvents = log.events.filter((e) => e.sessionId === sessionId && e.turnId === turnId)
   const toolUses: { stepId: number; callId: string; name: string }[] = []
   for (const e of turnEvents) {
     if (e.type !== 'assistant/message') {continue}

@@ -6,7 +6,8 @@
 //   工具效果是进程外计数文件（追加一行）——进程死了证据还在
 // recover-runner：跑一次 store.recover 打印 verdict；io 闸门版可在补缺 sync
 //   在途时卡住（recover-sync-held）——父进程在此杀它复现「恢复一半再崩」
-import { appendFile, open } from 'node:fs/promises'
+import { appendFileSync } from 'node:fs'
+import { appendFile, open, type FileHandle } from 'node:fs/promises'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import type { JsonlIo } from './jsonl.js'
 import { publishCredential } from './confirmed.js'
@@ -88,7 +89,7 @@ if (mode === 'tool-holder') {
   setInterval(() => {}, 1000) // 生死由父进程决定
 } else if (mode === 'dual-tool-holder') {
   // 单步双调用：C1 先执行完毕（结果已 sync），C2 的 tool/start 写入被 io 闸门拦停——
-  // 父进程在此 SIGKILL = 「C1 结果保存后、C2 写入前」的精确崩溃时点（评审点名场景）。
+  // 父进程在此 SIGKILL = 「C1 结果保存后、C2 写入前」的精确崩溃时点。
   // 闸门按字节内容匹配：拦的是写本身，C2 连一个字节都没出去
   const model = (() => {
     let calls = 0
@@ -154,26 +155,34 @@ if (mode === 'tool-holder') {
   }
   setInterval(() => {}, 1000)
 } else if (mode === 'recover-runner' || mode === 'recover-holder') {
-  // recover-holder：补缺批的 fsync 在途卡住并报到——父进程在此杀 = 恢复一半再崩
-  let firstFsync = true
+  // 开卷同样会同步，只有实际追加补缺记录后的日志同步才是强杀停点。
+  let writtenLog: FileHandle | undefined
   const io: JsonlIo | undefined = mode === 'recover-holder'
     ? {
         open: (p) => open(p, 'a'),
-        publishCredential: (c, d) => publishCredential(c, d),
-        write: (h, d) => h.write(d),
+        publishCredential,
+        write: async (h, bytes) => {
+          const written = await h.write(bytes)
+          if (written.bytesWritten > 0) {writtenLog = h}
+          return written
+        },
         fsync: async (h) => {
-          if (firstFsync) {
-            firstFsync = false
+          if (h === writtenLog) {
             send({ phase: 'recover-sync-held' })
-            await new Promise<void>(() => {}) // 永不放行——放行语义不存在，只有被杀
+            await new Promise<never>(() => {})
           }
           return h.sync()
         },
       }
     : undefined
+  const unexpectedCall = (): never => {
+    appendFileSync(counterFile, 'unexpected execution during recovery\n')
+    throw new Error('恢复不能执行模型或工具')
+  }
   const store = createSessionStore({
-    dir: dir ?? '', model: 'test-model',
-    callModel: toolTurnModel().callModel, tools: [], ...(io ? { io } : {}),
+    dir, model: 'test-model', io,
+    callModel: unexpectedCall,
+    tools: [{ name: 'effect-tool', schema: {}, validate: () => null, execute: unexpectedCall }],
   })
   try {
     const verdict = await store.recover(sessionId ?? '')

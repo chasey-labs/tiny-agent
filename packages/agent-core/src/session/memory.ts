@@ -4,9 +4,7 @@
 // 这让测试可以用同一套门控逻辑跑 loop，而不需要真磁盘
 import type { NewSessionEvent, SessionEvent } from './events.js'
 
-/** 存储失败：写盘或同步失败时由日志实现抛出。
-    durableSeq 是失败前最后确认的 seq——内存态事实，上报不依赖再次写盘 */
-/** 提交前的取消错误：错误通道的一员（非法编号/存储故障同类） */
+/** 接收前拒绝提交的原因；接收后的错误由 Run 报告。 */
 export class SubmitError extends Error {
   readonly reason: 'cancelled' | 'invalid' | 'storage' | 'untrusted_history' | 'unfinished_history'
   /** 最后核实的持久序号：只在确知时填写——未知不填 0（0 是有信息的值：什么都没存上） */
@@ -23,22 +21,23 @@ export class SubmitError extends Error {
   }
 }
 
-export type StoragePhase = 'open' | 'write' | 'fsync' | 'publish'
+export type StoragePhase = 'open' | 'write' | 'fsync' | 'publish' | 'backup' | 'truncate' | 'close'
 
 export class StorageError extends Error {
-  readonly durableSeq: number
-  /** 失败阶段：写盘/同步/凭据发布/开卷确权——错误通道必须保真，
-      「写进去了没确认」与「连写都没写进去」的恢复含义天差地别（V9b） */
+  /** 未读到可信历史时确认位置未知，不等于空日志的 0。 */
+  readonly durableSeq?: number
   readonly phase?: StoragePhase
-  constructor(message: string, durableSeq: number, options?: { cause?: unknown; phase?: StoragePhase }) {
+  constructor(message: string, durableSeq: number | undefined, options?: { cause?: unknown; phase?: StoragePhase }) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined)
     this.name = 'StorageError'
-    this.durableSeq = durableSeq
+    if (durableSeq !== undefined) {this.durableSeq = durableSeq}
     if (options?.phase !== undefined) {this.phase = options.phase}
   }
 }
 
 export type SessionLog = {
+  /** 未显式指定会话时可沿用的编号。空的内存日志或混合会话没有默认编号。 */
+  readonly sessionId?: string
   /** 追加一条事件，返回带 seq/ts 的完整形态。
       注意：接受 ≠ 持久——持久化以 sync() 解决为准（#25 的核心语义）。
       存储进入失败态后追加会抛 StorageError：不补写虚假记录 */
@@ -62,12 +61,16 @@ export function createMemoryLog(): SessionLog {
   // 内存实现无失败态：接受即持久
   const stored: SessionEvent[] = []
   return {
+    get sessionId() {
+      const id = stored[0]?.sessionId
+      return stored.every((event) => event.sessionId === id) ? id : undefined
+    },
     append(event) {
       const full = {
         ...event,
         seq: stored.length + 1,
         ts: new Date().toISOString(),
-      } as SessionEvent
+      }
       stored.push(full)
       return full
     },

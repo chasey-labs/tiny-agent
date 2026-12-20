@@ -26,6 +26,7 @@ export function createControllableLog(): SyncControl {
     for (const w of waiters.splice(0)) {w()}
   }
   const log: SessionLog = {
+    get sessionId() {return inner.sessionId},
     append: (e) => inner.append(e),
     get lastSeq() {
       return inner.lastSeq

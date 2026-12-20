@@ -32,6 +32,21 @@ const result = (stepId: number, callId: string) => ({
 const resultsOf = (log: SessionLog) => log.events.filter((e) => e.type === 'tool/result')
 
 describe('reconcileToolPairing 四级配对', () => {
+  it('跨会话同轮同号：不借用其他会话的结果，也不补其他会话的声明', () => {
+    const log = createMemoryLog()
+    const sessionId = '55555555-5555-4555-8555-555555555555'
+    log.append({ ...assistantMsg(1, ['C1', 'C2']), sessionId })
+    log.append({ ...result(1, 'C1'), sessionId })
+    log.append(assistantMsg(1, ['C1']))
+
+    reconcileToolPairing(log, S1, T1, '进程中断')
+
+    expect(resultsOf(log)).toMatchObject([
+      { sessionId, callId: 'C1', content: '真实结果' },
+      { sessionId: S1, callId: 'C1', state: 'not_started', isError: true },
+    ])
+  })
+
   it('跨步同号：步 1 的结果不替步 2 顶账；步 2 缺口按自己的 stepId 补 not_started', () => {
     const log = createMemoryLog()
     log.append(assistantMsg(1, ['C1']))

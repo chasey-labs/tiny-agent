@@ -3,11 +3,13 @@
 // 本层钉「时点的真实性」——崩溃发生在工具效果前/后、恢复半截再崩，
 // 进程外计数文件是效果证据：进程死了它还在，恢复绝不能把它变多或变没。
 // 不用 sleep 猜时序：崩溃时点全靠子进程闸门报到点 + SIGKILL 的精确合奏
+import { once } from 'node:events'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { type Child, killChild, signalChild, spawnChild, waitPhase } from './children.js'
+import { readCredential } from './confirmed.js'
 import { scanJsonl } from './jsonl.js'
 
 const childEntry = new URL('./recover.child.ts', import.meta.url)
@@ -32,39 +34,47 @@ function spawn(dir: string, mode: string, sessionId: string, turnId: string, cou
 }
 
 async function counterLines(path: string): Promise<number> {
-  const content = await readFile(path, 'utf8').catch(() => '')
+  const content = await readFile(path, 'utf8')
   return content.split('\n').filter(Boolean).length
+}
+
+async function killAtPhase(child: Child, phase: string): Promise<void> {
+  await waitPhase(child, phase)
+  signalChild(child, 'SIGKILL')
+  await child.exited
+  expect(child.proc.signalCode).toBe('SIGKILL')
 }
 
 async function eventsOf(dir: string, sessionId: string) {
   const scan = await scanJsonl(join(dir, 'sessions', `${sessionId}.jsonl`), sessionId)
-  if (scan.kind === 'untrusted') {throw new Error(`untrusted: ${scan.reason}`)}
+  if (scan.kind !== 'clean') {throw new Error(scan.kind === 'torn' ? '非预期的撕裂尾' : scan.reason)}
   return scan.events
 }
 
-async function recoverOnce(dir: string, sessionId: string, counter: string): Promise<Record<string, unknown>> {
+async function recoverOnce(dir: string, sessionId: string, counter: string): Promise<unknown> {
   const runner = spawn(dir, 'recover-runner', sessionId, '-', counter, false)
-  await runner.exited
-  const line = runner.stdout.trim().split('\n').pop() ?? '{}'
-  return JSON.parse(line) as Record<string, unknown>
+  await once(runner.proc, 'close') // stdout 也须读完，不能只等 exit
+  expect(runner.proc.exitCode).toBe(0)
+  return JSON.parse(runner.stdout)
 }
 
 afterEach(async () => {
-  for (const child of children.splice(0)) {await killChild(child)}
+  for (const child of children.splice(0)) {
+    if (child.proc.exitCode === null && child.proc.signalCode === null) {await killChild(child)}
+  }
   for (const dir of dirs.splice(0)) {await rm(dir, { recursive: true, force: true })}
 })
 
-describe('recover 跨进程：三时点强杀', () => {
+describe('recover 跨进程强杀', () => {
   it('时点 A：tool/start 落盘后、效果前杀——计数 0，补 unknown 收官 interrupted', async () => {
     const dir = await tempDir()
     const counter = join(dir, 'counter.txt')
     await writeFile(counter, '')
     const holder = spawn(dir, 'tool-holder', S1, T1, counter, true)
-    await waitPhase(holder, 'tool-reached') // tool/start 已 sync 落盘（#25 门控），效果未发生
-    signalChild(holder, 'SIGKILL')
-    await holder.exited
+    await killAtPhase(holder, 'tool-reached')
 
     expect(await counterLines(counter)).toBe(0) // 效果从未发生——进程外证据
+    expect((await eventsOf(dir, S1)).at(-1)).toMatchObject({ type: 'tool/start', callId: 'call1' })
 
     const verdict = await recoverOnce(dir, S1, counter)
     expect(verdict).toMatchObject({ kind: 'ready' })
@@ -88,11 +98,10 @@ describe('recover 跨进程：三时点强杀', () => {
     const holder = spawn(dir, 'tool-holder', S1, T1, counter, true)
     await waitPhase(holder, 'tool-reached')
     holder.proc.send?.({ cmd: 'release', gate: 1 })
-    await waitPhase(holder, 'tool-effect-done') // 效果已发生，结果永远回不去（闸 2 不放行）
-    signalChild(holder, 'SIGKILL')
-    await holder.exited
+    await killAtPhase(holder, 'tool-effect-done')
 
     expect(await counterLines(counter)).toBe(1) // 效果真实发生过
+    expect((await eventsOf(dir, S1)).at(-1)).toMatchObject({ type: 'tool/start', callId: 'call1' })
 
     const verdict = await recoverOnce(dir, S1, counter)
     expect(verdict).toMatchObject({ kind: 'ready' })
@@ -101,6 +110,7 @@ describe('recover 跨进程：三时点强杀', () => {
     const fills = events.filter((e) => e.type === 'tool/result')
     expect(fills.length).toBe(1)
     expect(fills[0]).toMatchObject({ state: 'unknown', isError: true })
+    expect(events.at(-1)).toMatchObject({ type: 'turn/end', status: 'interrupted' })
     expect(await counterLines(counter)).toBe(1) // 恢复绝不重复执行——计数不多不少
   }, 30000)
 
@@ -113,11 +123,13 @@ describe('recover 跨进程：三时点强杀', () => {
     holder.proc.send?.({ cmd: 'release', gate: 1 })
     await waitPhase(holder, 'tool-effect-done')
     holder.proc.send?.({ cmd: 'release', gate: 2 }) // 工具正常返回——结果批落盘
-    await waitPhase(holder, 'model-step-2') // 结果已 sync（loop 次序）、收官未至
-    signalChild(holder, 'SIGKILL')
-    await holder.exited
+    await killAtPhase(holder, 'model-step-2')
 
     expect(await counterLines(counter)).toBe(1)
+    const before = await eventsOf(dir, S1)
+    expect(before.slice(-2)).toMatchObject([
+      { type: 'tool/result', content: 'tool-ok', isError: false }, { type: 'step/start', stepId: 2 },
+    ])
 
     expect(await recoverOnce(dir, S1, counter)).toMatchObject({ kind: 'ready' })
     const events = await eventsOf(dir, S1)
@@ -126,30 +138,31 @@ describe('recover 跨进程：三时点强杀', () => {
     const results = events.filter((e) => e.type === 'tool/result')
     expect(results.length).toBe(1)
     expect(results[0]).toMatchObject({ content: 'tool-ok', isError: false })
-    expect((results[0] as { state?: string }).state).toBeUndefined()
+    expect(results[0].state).toBeUndefined()
+    expect(events.slice(0, -1)).toEqual(before)
     expect(events.filter((e) => e.type === 'turn/end').length).toBe(1)
+    expect(await counterLines(counter)).toBe(1)
   }, 30000)
 
 
-  it('写入前强杀（评审点名回归）：C1 结果后、C2 tool/start 写入前——C1 原样、C2 not_started', async () => {
+  it('C1 结果后、C2 tool/start 写入前强杀：C1 原样、C2 not_started', async () => {
     const dir = await tempDir()
     const counter = join(dir, 'counter.txt')
     await writeFile(counter, '')
     const holder = spawn(dir, 'dual-tool-holder', S1, T1, counter, true)
-    await waitPhase(holder, 'c2-start-write-held') // C1 结果已 sync 落盘；C2 连一个字节都没写出去
-    signalChild(holder, 'SIGKILL')
-    await holder.exited
+    await killAtPhase(holder, 'c2-start-write-held')
 
     expect(await counterLines(counter)).toBe(1) // 只有 C1 的效果真实发生
+    expect((await eventsOf(dir, S1)).at(-1)).toMatchObject({ type: 'tool/result', callId: 'c-one' })
 
     expect(await recoverOnce(dir, S1, counter)).toMatchObject({ kind: 'ready' })
     const events = await eventsOf(dir, S1)
     const results = events.filter((e) => e.type === 'tool/result')
     expect(results.length).toBe(2)
-    const byCall = (id: string) => results.find((e) => (e as { callId?: string }).callId === id)
+    const byCall = (id: string) => results.find((e) => e.callId === id)
     // C1 原样保留：内容、无配平标记——恢复一个字节没动它
     expect(byCall('c-one')).toMatchObject({ content: 'tool-ok', isError: false })
-    expect((byCall('c-one') as { state?: string })?.state).toBeUndefined()
+    expect(byCall('c-one')?.state).toBeUndefined()
     // C2 补 not_started——无 tool/start 是门控定理：绝未执行
     expect(byCall('c-two')).toMatchObject({ state: 'not_started', isError: true })
     // 恢复期间模型/工具新增调用均为 0——计数器不多不少
@@ -168,19 +181,27 @@ describe('recover 跨进程：三时点强杀', () => {
     await writeFile(counter, '')
     // 先造一个崩溃现场
     const holder = spawn(dir, 'tool-holder', S1, T1, counter, true)
-    await waitPhase(holder, 'tool-reached')
-    signalChild(holder, 'SIGKILL')
-    await holder.exited
+    await killAtPhase(holder, 'tool-reached')
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    expect((await eventsOf(dir, S1)).map((e) => e.type)).toEqual([
+      'turn/start', 'step/start', 'assistant/message', 'tool/start',
+    ])
 
     // 第一次恢复：recover-holder 卡在补缺批的 fsync——write 已发生、sync 未果时被杀
     const half = spawn(dir, 'recover-holder', S1, '-', counter, true)
-    await waitPhase(half, 'recover-sync-held')
-    signalChild(half, 'SIGKILL')
-    await half.exited
+    await killAtPhase(half, 'recover-sync-held')
+    const atKill = await readFile(file)
+    expect((await eventsOf(dir, S1)).slice(4)).toMatchObject([
+      { type: 'tool/result', state: 'unknown', isError: true, callId: 'call1' },
+      { type: 'turn/end', status: 'interrupted', error: { kind: 'process_interrupted' } },
+    ])
+    expect(await readCredential(dir, S1)).toBeNull()
 
     // 重入恢复：前任的半截现场（字节可见未确认的补缺）必须被正确吸收
     const verdict = await recoverOnce(dir, S1, counter)
     expect(verdict).toMatchObject({ kind: 'ready' })
+    expect(await readFile(file)).toEqual(atKill)
+    expect(await readCredential(dir, S1)).toMatchObject({ terminalSeq: 6, byteBoundary: atKill.length })
 
     const events = await eventsOf(dir, S1)
     // 恰好一次：turn/end 一条、补缺结果一条——重入不多写
@@ -188,9 +209,9 @@ describe('recover 跨进程：三时点强杀', () => {
     expect(events.filter((e) => e.type === 'tool/result').length).toBe(1)
 
     // 再恢复一次：完全幂等——字节级不再变化
-    const onceBytes = await readFile(join(dir, 'sessions', `${S1}.jsonl`))
     expect(await recoverOnce(dir, S1, counter)).toMatchObject({ kind: 'ready' })
-    expect(await readFile(join(dir, 'sessions', `${S1}.jsonl`))).toEqual(onceBytes)
+    expect(await readFile(file)).toEqual(atKill)
+    expect(await counterLines(counter)).toBe(0)
   }, 30000)
 
   it('恢复后新轮可提交：ready 是「可用」的兑现——新轮看到前轮半截历史继续任务', async () => {
@@ -198,9 +219,7 @@ describe('recover 跨进程：三时点强杀', () => {
     const counter = join(dir, 'counter.txt')
     await writeFile(counter, '')
     const holder = spawn(dir, 'tool-holder', S1, T1, counter, true)
-    await waitPhase(holder, 'tool-reached')
-    signalChild(holder, 'SIGKILL')
-    await holder.exited
+    await killAtPhase(holder, 'tool-reached')
 
     expect(await recoverOnce(dir, S1, counter)).toMatchObject({ kind: 'ready' })
 
@@ -209,8 +228,6 @@ describe('recover 跨进程：三时点强杀', () => {
     const submission = await waitPhase(probe, 'submission')
     expect(submission).toMatchObject({ kind: 'accepted' })
     // 工具的闸门又卡住了——本测试不关心结局，杀掉即可（会话已证可用）
-    await waitPhase(probe, 'tool-reached')
-    signalChild(probe, 'SIGKILL')
-    await probe.exited
+    await killAtPhase(probe, 'tool-reached')
   }, 30000)
 })

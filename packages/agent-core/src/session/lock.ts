@@ -10,7 +10,13 @@
 // 因此锁文件永不删除、永不替换：删除重建换 inode，老持有者的锁在新文件上无效，
 // 两个进程各锁各的等于没锁。文件堆积是刻意的——删锁文件恰恰是错误语义
 import fs from 'node:fs'
+import { join } from 'node:path'
 import fsx from 'fs-native-extensions'
+
+export const locksDirOf = (dir: string) => join(dir, 'sessions', 'locks')
+export const writeLockPath = (dir: string, sessionId: string) => join(locksDirOf(dir), `${sessionId}.write.lock`)
+export const acceptLockPath = (dir: string, sessionId: string, turnId: string) =>
+  join(locksDirOf(dir), `${sessionId}.${turnId}.accept.lock`)
 
 /** 一把已取得的独占写锁。释放 = 关闭 fd（内核随 fd 关闭放锁） */
 export type WriteLock = {

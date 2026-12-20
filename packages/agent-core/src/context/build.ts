@@ -20,9 +20,7 @@
 // ── 最小化上下文装载（什么不进上下文）──────────────────────────────
 //   · 截止序号以外的事件一律不可见——还原第 2 步时，后来的答案、追问、
 //     设置变更都不可能泄漏进去（快照保真）
-//   · 孤立问题不进：一轮没产出任何助手消息就结束了，那次提问是死重
-//     token，且连续两条 user 消息违反协议交替性
-//   · 半截内容根本不存在于日志（#23：只有完整消息才落账），无需过滤
+//   · 失败或中断轮只保留配对的工具交互及其原问题。完整的助手消息不一定是已提交的回答。
 //   · 每条事实恰好一次：问题、调用、结果、答案各一份——不复制、不摘要
 //     重复（压缩是将来独立立项的事，组装器不代劳）
 //   · UI 投影的修饰（卡片形态、摘要）永不进模型输入——模型只看事实
@@ -31,22 +29,20 @@
 // 配对腐败（调用缺结果、结果对不上调用）→ 阻止请求，报错给 loop。
 // 不补记录、不猜测、不绕路——修复是恢复逻辑（B6）的职责，
 // 组装器替它补洞只会让腐败永远隐形。
-import type { Message, ModelInput, UserContentBlock } from '@tiny-agent/provider/types'
+import type { AssistantMessage, Message, ModelInput, UserContentBlock } from '@tiny-agent/provider/types'
 import type { SessionEvent } from '../session/events.js'
 
 type StepStart = Extract<SessionEvent, { type: 'step/start' }>
-type AssistantMessageEvent = Extract<SessionEvent, { type: 'assistant/message' }>
-type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: unknown }
 
 export type BuildResult = { ok: true; input: ModelInput } | { ok: false; reason: string }
 
 type ToolResultEvent = Extract<SessionEvent, { type: 'tool/result' }>
 
-type StepChunk = { message?: AssistantMessageEvent; results: ToolResultEvent[] }
+type StepChunk = { message: AssistantMessage; results: Map<string, ToolResultEvent> }
 
 type TurnChunk = {
   input: string
-  ended: boolean
+  turnId: string
   endStatus?: 'completed' | 'failed' | 'interrupted'
   /** stepId → 该步的消息与结果（按事件顺序自然有序） */
   steps: Map<number, StepChunk>
@@ -58,101 +54,60 @@ type TurnChunk = {
  * @param stepStart 目标步的快照事件：设置来源 + 历史截止序号
  */
 export function buildContext(events: readonly SessionEvent[], stepStart: StepStart): BuildResult {
-  const cutoff = stepStart.historyCutoffSeq
-  const relevant = events.filter((e) => e.seq <= cutoff && e.turnId !== undefined)
-
-  // ── 第一遍：按轮分块（保持 seq 顺序）──
+  // 先按快照截取，再判断每轮的终态；后来的收官不能改变先前的模型输入。
   const turns: TurnChunk[] = []
   let current: TurnChunk | undefined
-  for (const event of relevant) {
+  for (const event of events) {
+    if (event.seq > stepStart.historyCutoffSeq || event.sessionId !== stepStart.sessionId) {continue}
     if (event.type === 'turn/start') {
-      current = { input: event.input, ended: false, steps: new Map() }
+      if (current) {return { ok: false, reason: '轮次重叠，无法还原模型输入' }}
+      current = { turnId: event.turnId, input: event.input, steps: new Map() }
       turns.push(current)
+    } else if (!current || current.turnId !== event.turnId) {
+      return { ok: false, reason: `第 ${event.seq} 条记录不属于当前轮次` }
     } else if (event.type === 'turn/end') {
-      if (current) {
-        current.ended = true
-        current.endStatus = event.status
-      }
-    } else if (!current) {
-      continue // 轮外事件（不应存在）不参与组装
+      current.endStatus = event.status
+      current = undefined
     } else if (event.type === 'assistant/message') {
-      const step: StepChunk = current.steps.get(event.stepId) ?? { results: [] }
-      step.message = event
-      current.steps.set(event.stepId, step)
+      if (current.steps.has(event.stepId)) {return { ok: false, reason: `第 ${event.stepId} 步有重复助手消息` }}
+      current.steps.set(event.stepId, { message: event.message, results: new Map() })
     } else if (event.type === 'tool/result') {
-      const step: StepChunk = current.steps.get(event.stepId) ?? { results: [] }
-      step.results.push(event)
-      current.steps.set(event.stepId, step)
+      const step = current.steps.get(event.stepId)
+      if (!step) {return { ok: false, reason: `第 ${event.stepId} 步有工具结果但无助手消息` }}
+      if (step.results.has(event.callId)) {return { ok: false, reason: `调用 ${event.callId} 有重复结果` }}
+      step.results.set(event.callId, event)
     }
   }
 
-  // ── 第二遍：逐轮产出消息，校验配对 ──
   const messages: Message[] = []
   for (const turn of turns) {
-    const stepIds = [...turn.steps.keys()].sort((a, b) => a - b)
-    const hasAssistant = stepIds.some((id) => turn.steps.get(id)?.message !== undefined)
-    if (!hasAssistant && turn.ended) {
-      continue // 孤立问题：整轮零产出，问题与噪声一并丢弃
-    }
-    messages.push({ role: 'user', content: turn.input })
-
-    for (const stepId of stepIds) {
-      const step = turn.steps.get(stepId)
-      if (!step) {continue}
-      if (step.results.length > 0 && !step.message) {
-        return { ok: false, reason: `第 ${stepId} 步有工具结果但无助手消息：历史配对腐败` }
-      }
-      if (!step.message) {continue}
-      const calls = step.message.message.content.filter(
-        (b): b is ToolUseBlock => typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'tool_use'
-      )
-      if (calls.length === 0) {
-        if (step.results.length > 0) {
-          return { ok: false, reason: `第 ${stepId} 步的助手消息未调用工具却存在工具结果：历史配对冲突` }
+    const retained: Message[] = []
+    for (const [stepId, step] of turn.steps) {
+      const blocks: UserContentBlock[] = []
+      // 结果只在本步有效，按声明顺序取走一次。剩余或重复消费都表示配对冲突。
+      for (const call of step.message.content) {
+        if (call.type !== 'tool_use') {continue}
+        const result = step.results.get(call.id)
+        if (!result || result.name !== call.name) {
+          return { ok: false, reason: `调用 ${call.id} 缺少匹配的结果` }
         }
-        // 纯文本步 = 最终回答候选。未交付过滤（P2-build）：非 completed 收官的
-        // 回答从未抵达用户——把它当历史是替用户对模型说谎；问题真实问过保留，
-        // 含工具调用的消息是工作事实不受此过滤
-        if (turn.endStatus === 'completed') {
-          messages.push(step.message.message)
-        }
-        continue
-      }
-      // 含工具调用的步：工作事实——中断轮也保真放行
-      messages.push(step.message.message)
-
-      // 配对校验：每个调用恰好一个结果，每个结果对得上调用——缺一即腐败，阻止请求
-      const byCallId = new Map<string, (typeof step.results)[number]>()
-      for (const result of step.results) {
-        if (byCallId.has(result.callId)) {
-          return { ok: false, reason: `调用 ${result.callId} 有重复结果：历史配对冲突` }
-        }
-        byCallId.set(result.callId, result)
-      }
-      for (const result of step.results) {
-        if (!calls.some((c) => c.id === result.callId)) {
-          return { ok: false, reason: `结果 ${result.callId} 对不上本步任何调用：历史配对冲突` }
-        }
-      }
-      for (const call of calls) {
-        if (!byCallId.has(call.id)) {
-          return { ok: false, reason: `调用 ${call.id} 缺少结果：历史配对缺失（待恢复逻辑补记）` }
-        }
-      }
-
-      // 按调用顺序配对（不是按结果事件顺序）——调用号是唯一的权威
-      const blocks: UserContentBlock[] = calls.map((call) => {
-        const result = byCallId.get(call.id)
-        // 上面的校验保证存在；防御性兜底按腐败处理不如显式抛出
-        if (!result) {throw new Error('unreachable: pairing validated')}
-        return {
-          type: 'tool_result' as const,
+        step.results.delete(call.id)
+        blocks.push({
+          type: 'tool_result',
           tool_use_id: call.id,
           content: result.content,
           ...(result.isError ? { is_error: true } : {}),
-        }
-      })
-      messages.push({ role: 'user', content: blocks })
+        })
+      }
+      if (step.results.size) {return { ok: false, reason: `第 ${stepId} 步存在无声明的工具结果` }}
+      if (blocks.length) {
+        retained.push(step.message, { role: 'user', content: blocks })
+      } else if (turn.endStatus === 'completed') {
+        retained.push(step.message)
+      }
+    }
+    if (!turn.endStatus || retained.length) {
+      messages.push({ role: 'user', content: turn.input }, ...retained)
     }
   }
 

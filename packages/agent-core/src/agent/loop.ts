@@ -31,7 +31,7 @@ import type { AgentEvent } from '@tiny-agent/shared'
 import { buildContext } from '../context/build.js'
 import { reconcileToolPairing } from '../session/reconcile.js'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
-import { isValidId } from '../session/events.js'
+import { isValidId, textOfMessage } from '../session/events.js'
 import { createMemoryLog, StorageError, type SessionLog } from '../session/memory.js'
 
 export type ToolCall = { id: string; name: string; input: unknown }
@@ -77,7 +77,7 @@ export type LoopDeps = {
   signal?: AbortSignal
   /** 一轮内最多请求模型次数，含首次。默认 10 */
   maxSteps?: number
-  /** 会话号与轮次号：UUID v4（调用方生成）。缺省时核心自配——HTTP 接线（C 组）落地前的过渡形态 */
+  /** UUID v4。省略会话号时沿用日志的唯一会话，混合日志须显式指定。省略轮次号时生成新号。 */
   sessionId?: string
   turnId?: string
   /** 会话日志：多轮连续性由调用方持有同一实例达成。缺省时每轮自配（事件仍落账但不可取回） */
@@ -91,6 +91,11 @@ export type LoopDeps = {
 }
 
 const DEFAULT_MAX_STEPS = 10
+
+/** 只有未绑定的空日志可以开启新会话，不能让一次有歧义的追问悄悄丢失上下文。 */
+export function defaultSessionId(log: SessionLog): string | undefined {
+  return log.sessionId ?? (log.lastSeq === 0 ? crypto.randomUUID() : undefined)
+}
 
 const invalid = (message: string): AgentEvent => ({ type: 'error', kind: 'invalid', message })
 
@@ -126,12 +131,6 @@ function extractQuestion(messages: unknown[]): string {
   return ''
 }
 
-const textOfMessage = (content: ContentBlock[]): string =>
-  content
-    .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-    .map((b) => b.text)
-    .join('')
-
 /**
  * 驱动一轮：重复「请求模型 → 翻译事件 → 按 stopReason 裁决」，直到 done 或出错。
  * 全程把事实写进会话日志：turn/start → (step/start → assistant/message → tool/*) ×n → turn/end。
@@ -148,14 +147,17 @@ export async function* runLoop({
   onPhase,
   onAccepted,
 }: LoopDeps): AsyncGenerator<AgentEvent, void, void> {
-  const sid = sessionId ?? crypto.randomUUID()
+  const theLog = log ?? createMemoryLog()
+  const sid = sessionId ?? defaultSessionId(theLog)
+  if (sid === undefined) {
+    yield invalid('日志没有唯一会话，请显式指定 sessionId')
+    return
+  }
   const tid = turnId ?? crypto.randomUUID()
   if (!isValidId(sid) || !isValidId(tid)) {
     yield invalid('sessionId/turnId 须为带连字符的小写 UUID v4')
     return
   }
-  const theLog = log ?? createMemoryLog()
-
   const initialMessages = Array.isArray(request.messages) ? request.messages : []
   const schemas = tools.map((t) => t.schema)
   const options = Object.fromEntries(
@@ -209,7 +211,7 @@ export async function* runLoop({
     } catch (err) {
       storageBroken = true
       // durableSeq 是内存态事实：上报不依赖再次写盘（写盘坏了还拿写盘报告就滑稽了）
-      const durableSeq = err instanceof StorageError ? err.durableSeq : 0
+      const durableSeq = err instanceof StorageError ? err.durableSeq ?? theLog.durableSeq : theLog.durableSeq
       const detail = err instanceof Error ? err.message : String(err)
       return {
         type: 'error',

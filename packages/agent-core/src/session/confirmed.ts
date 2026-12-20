@@ -4,16 +4,15 @@
 // 跨进程读者无法知道写者 fsync 到哪——但写者自己可以留下证据：
 //   推理链：凭据存在且校验吻合 ⟹ 写者曾真实完成 ≤terminalSeq 的 fsync
 //          ⟹ 那些字节真持久（fsync 一旦完成不可撤销）
-// 凭据本身也是 fsync 过的文件——它与日志同寿，不比日志更脆弱。
-//
-// 凭据可重建不代表可伪造：恢复者持写锁后自己 fsync 日志再补发——
-// 确权的是「现在」不是「上次」，不反推历史同步成功（#48 V2 评审纪律）。
+// 恢复者持写锁后自己 fsync 日志再补发，不反推历史同步成功。
 // 只增前移：凭据只随更新的终态前移，T2 启动不使 T1 降级（append-only
 // 保证旧字节永不移动，确认过前缀的凭据对旧终态持续有效）。
+import { isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
-import { parseEventLine } from './events.js'
-import { open, readFile, rename } from 'node:fs/promises'
+import { readFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
+import { parseEventLine } from './events.js'
+import { writeFully, writeThenPublish } from './file-io.js'
 
 /** 凭据文件格式。byteBoundary + prefixSha256 防凭据与日志错配：
     读者读日志前 byteBoundary 字节验哈希，吻合才证明这份凭据说的就是这份日志 */
@@ -31,75 +30,51 @@ export type ConfirmedCredential = {
 export const credentialPath = (dir: string, sessionId: string) =>
   join(dir, 'sessions', `${sessionId}.confirmed.json`)
 
-/** 计算日志前缀的凭据字段：读前 byteBoundary 字节并哈希 */
-export async function hashPrefix(filePath: string, byteBoundary: number): Promise<string> {
-  const handle = await open(filePath, 'r')
-  try {
-    const buf = Buffer.alloc(byteBoundary)
-    const { bytesRead } = await handle.read(buf, 0, byteBoundary, 0)
-    if (bytesRead < byteBoundary) {
-      throw new Error(`日志短于凭据边界（${bytesRead} < ${byteBoundary}）：文件被外力截短`)
-    }
-    return createHash('sha256').update(buf).digest('hex')
-  } finally {
-    await handle.close()
-  }
-}
-
-/** 字节计数的写全循环：write 合法部分返回（与 jsonl flush 同一纪律）——
-    字节数不核，短写残缺凭据会被 rename 覆盖掉完好的旧凭据（P1-3） */
-export async function writeFully(
-  write: (bytes: Buffer) => Promise<{ bytesWritten: number }>,
-  bytes: Buffer,
-): Promise<void> {
-  let offset = 0
-  while (offset < bytes.length) {
-    const res = await write(bytes.subarray(offset))
-    if (res.bytesWritten <= 0) {
-      throw new Error('写入零进展：字节数为 0 的 write 在重试下不会自愈')
-    }
-    offset += res.bytesWritten
-  }
-}
-
 /** 原子发布凭据：临时文件写全（字节计数）+ fsync + 关闭成功后才能 rename 替换。
     任一环节失败抛错——旧凭据原样保留：残缺证据永不覆盖有效证据 */
 export async function publishCredential(credential: ConfirmedCredential, dir: string): Promise<void> {
   const finalPath = credentialPath(dir, credential.sessionId)
   const tmpPath = `${finalPath}.tmp`
-  const handle = await open(tmpPath, 'w')
-  try {
+  await writeThenPublish(tmpPath, 'w', async (handle) => {
     await writeFully((bytes) => handle.write(bytes), Buffer.from(JSON.stringify(credential), 'utf8'))
     await handle.sync()
-  } finally {
-    await handle.close()
-  }
-  await rename(tmpPath, finalPath) // 同目录 rename 原子替换——读者要么看到旧版要么看到新版
+  }, () => rename(tmpPath, finalPath))
 }
 
-/** 读取并校验凭据形状。文件不存在/损坏/形状非法都返回 null——缺凭据不是错误，是 observed */
+export class CredentialConflict extends Error {}
+
+function isCredential(value: unknown): value is ConfirmedCredential {
+  if (typeof value !== 'object' || value === null) {return false}
+  return 'v' in value && value.v === 1
+    && 'sessionId' in value && typeof value.sessionId === 'string'
+    && 'terminalSeq' in value && typeof value.terminalSeq === 'number'
+    && Number.isSafeInteger(value.terminalSeq) && value.terminalSeq > 0
+    && 'byteBoundary' in value && typeof value.byteBoundary === 'number'
+    && Number.isSafeInteger(value.byteBoundary) && value.byteBoundary > 0
+    && 'prefixSha256' in value && typeof value.prefixSha256 === 'string'
+    && /^[0-9a-f]{64}$/.test(value.prefixSha256)
+}
+
+/** 只有文件不存在才返回 null。坏凭据与读盘故障都不能授权重建。 */
 export async function readCredential(dir: string, sessionId: string): Promise<ConfirmedCredential | null> {
-  let raw: string
+  let raw: Buffer
   try {
-    raw = await readFile(credentialPath(dir, sessionId), 'utf8')
-  } catch {
-    return null
+    raw = await readFile(credentialPath(dir, sessionId))
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {return null}
+    throw err
   }
+  if (!isUtf8(raw)) {throw new CredentialConflict('持久化凭据不是有效的 UTF-8')}
+  let parsed: unknown
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    if (
-      parsed.v !== 1
-      || parsed.sessionId !== sessionId
-      || typeof parsed.terminalSeq !== 'number'
-      || typeof parsed.byteBoundary !== 'number'
-      || typeof parsed.prefixSha256 !== 'string'
-    ) {
-      return null
-    }
-    return parsed as unknown as ConfirmedCredential
-  } catch {
-    return null
+    parsed = JSON.parse(raw.toString('utf8'))
+  } catch (err) {
+    throw new CredentialConflict('持久化凭据不是合法的 JSON', { cause: err })
   }
+  if (!isCredential(parsed) || parsed.sessionId !== sessionId) {
+    throw new CredentialConflict('持久化凭据格式错误或属于其他会话')
+  }
+  return parsed
 }
 
 export type CredentialCheck = 'valid' | 'conflict'
@@ -113,22 +88,27 @@ export type CredentialCheck = 'valid' | 'conflict'
     IO 错误抛出让调用方决定（操作失败不是证据结论，恢复可以稍后重试） */
 export async function checkCredential(
   credential: ConfirmedCredential,
-  logFilePath: string,
+  log: string | Buffer,
 ): Promise<CredentialCheck> {
-  const handle = await open(logFilePath, 'r')
-  try {
-    const buf = Buffer.alloc(credential.byteBoundary)
-    const { bytesRead } = await handle.read(buf, 0, credential.byteBoundary, 0)
-    if (bytesRead < credential.byteBoundary) {return 'conflict'} // 字节被外力移除
-    if (createHash('sha256').update(buf).digest('hex') !== credential.prefixSha256) {return 'conflict'}
-    if (buf[buf.length - 1] !== 0x0a) {return 'conflict'} // 边界不在换行后——声明的不是整行前缀
-    const lineStart = buf.lastIndexOf(0x0a, buf.length - 2) + 1
-    const last = parseEventLine(buf.subarray(lineStart, buf.length - 1).toString('utf8'))
-    if (!last || last.type !== 'turn/end' || last.seq !== credential.terminalSeq) {return 'conflict'}
-    return 'valid'
-  } finally {
-    await handle.close()
+  if (!isCredential(credential)) {return 'conflict'}
+  let bytes = log
+  if (typeof bytes === 'string') {
+    try {
+      bytes = await readFile(bytes)
+    } catch (err) {
+      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {return 'conflict'}
+      throw err
+    }
   }
+  // 边界来自不可信的文件，不能按声明的长度分配内存。
+  const end = credential.byteBoundary
+  if (end > bytes.length || bytes[end - 1] !== 0x0a) {return 'conflict'}
+  const lineStart = bytes.lastIndexOf(0x0a, end - 2) + 1
+  const last = parseEventLine(bytes.subarray(lineStart, end - 1).toString('utf8'))
+  if (last?.type !== 'turn/end' || last.seq !== credential.terminalSeq
+    || last.sessionId !== credential.sessionId) {return 'conflict'}
+  const digest = createHash('sha256').update(bytes.subarray(0, end)).digest('hex')
+  return digest === credential.prefixSha256 ? 'valid' : 'conflict'
 }
 
 /** 核对凭据与日志：证据吻合才算 confirmed。任何校验失败都是 observed——不是错误 */
