@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseEventLine } from './events.js'
 import { createJsonlLog, scanJsonl, type JsonlLog } from './jsonl.js'
+import { publishCredential, type ConfirmedCredential } from './confirmed.js'
 import { StorageError } from './memory.js'
 
 const TURN = { sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', turnId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }
@@ -56,6 +57,7 @@ describe('jsonl 持久化：接受与确认分离', () => {
       sessionId: TURN.sessionId,
       io: {
         open: (p: string) => realOpen(p, 'a'),
+        publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
         write: async (h, d) => {
           writes++
           return h.write(d)
@@ -86,6 +88,7 @@ describe('jsonl 持久化：接受与确认分离', () => {
       sessionId: TURN.sessionId,
       io: {
         open: (p: string) => realOpen(p, 'a'),
+        publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
         write: async (h, d) => {
           await new Promise((r) => setTimeout(r, 5))
           return h.write(d)
@@ -114,6 +117,7 @@ describe('jsonl 失败闩锁', () => {
       sessionId: TURN.sessionId,
       io: {
         open: (p: string) => realOpen(p, 'a'),
+        publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
         write: async (h, d) => {
           if (broken) {throw new Error('磁盘满了')}
           return h.write(d)
@@ -142,6 +146,7 @@ describe('jsonl 失败闩锁', () => {
       sessionId: TURN.sessionId,
       io: {
         open: (p: string) => realOpen(p, 'a'),
+        publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
         write: (h, d) => h.write(d),
         fsync: async () => {
           throw new Error('fsync 失败')
@@ -308,6 +313,7 @@ describe('jsonl 短写纪律（review-gate V7 回归）：字节计数才算写�
       sessionId: TURN.sessionId,
       io: {
         open: (p: string) => realOpen(p, 'a'),
+        publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
         write: async (h, d) => {
           calls++
           // 每次只写前半截——合法短写，逼出补写循环
@@ -334,6 +340,7 @@ describe('jsonl 短写纪律（review-gate V7 回归）：字节计数才算写�
       sessionId: TURN.sessionId,
       io: {
         open: (p: string) => realOpen(p, 'a'),
+        publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
         write: () => Promise.resolve({ bytesWritten: 0 }),
         fsync: (h) => h.sync(),
       },
@@ -351,6 +358,7 @@ describe('jsonl 短写纪律（review-gate V7 回归）：字节计数才算写�
       sessionId: TURN.sessionId,
       io: {
         open: (p: string) => realOpen(p, 'a'),
+        publishCredential: (c: ConfirmedCredential, d: string) => publishCredential(c, d),
         write: async (h, d) => {
           if (first) {
             first = false

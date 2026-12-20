@@ -27,6 +27,7 @@ import type { LoopTool } from '../agent/loop.js'
 import type { ModelCaller } from '../agent/loop.js'
 import { isValidId, type SessionEvent } from './events.js'
 import { createJsonlLog, scanJsonl, type JsonlIo } from './jsonl.js'
+import { readCredential, verifyCredential } from './confirmed.js'
 import { tryAcquireWriteLock, type WriteLock } from './lock.js'
 
 /** 提交应答的判别联合：宿主控制面的回答，不是轮次内的失败（不进 AgentEvent 错误闭集）。
@@ -55,9 +56,12 @@ export type SessionTurn = {
 export type QueriedTurn =
   | { kind: 'unknown' }
   | { kind: 'unfinished'; input: string }
-  | { kind: 'completed'; answer: string }
-  | { kind: 'failed'; errorKind: string; message: string }
-  | { kind: 'interrupted'; errorKind: string; message: string }
+  // 终态种类的 confirmed 判别（#27 V2 落地）：true=凭据验证吻合——写者曾真实完成
+  // 覆盖该终态的 fsync，字节真持久；false=observed——读到了记录但无持久性证据。
+  // 读不到凭据/校验不吻合都不是错误，诚实报 observed
+  | { kind: 'completed'; answer: string; confirmed: boolean }
+  | { kind: 'failed'; errorKind: string; message: string; confirmed: boolean }
+  | { kind: 'interrupted'; errorKind: string; message: string; confirmed: boolean }
   | { kind: 'untrusted'; reason: string }
 
 export type SessionStoreDeps = {
@@ -87,10 +91,17 @@ export type SubmitParams = {
 /** 提交前的取消错误：错误通道的一员（非法编号/存储故障同类） */
 export class SubmitError extends Error {
   readonly reason: 'cancelled' | 'invalid' | 'storage' | 'untrusted_history' | 'unfinished_history'
-  constructor(reason: SubmitError['reason'], message: string) {
-    super(message)
+  /** 最后核实的持久序号：只在确知时填写——未知不填 0（0 是有信息的值：什么都没存上） */
+  readonly durableSeq?: number
+  constructor(
+    reason: SubmitError['reason'],
+    message: string,
+    options?: { cause?: unknown; durableSeq?: number },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined)
     this.name = 'SubmitError'
     this.reason = reason
+    if (options?.durableSeq !== undefined) {this.durableSeq = options.durableSeq}
   }
 }
 
@@ -123,12 +134,14 @@ function projectTurn(events: readonly SessionEvent[], turnId: string): QueriedTu
   if (!start || start.type !== 'turn/start') {return { kind: 'unknown' }}
   const end = mine.filter((e) => e.type === 'turn/end').at(-1)
   if (!end || end.type !== 'turn/end') {return { kind: 'unfinished', input: start.input }}
-  if (end.status === 'completed') {return { kind: 'completed', answer: end.answer ?? '' }}
+  // confirmed 占位 false：projectTurn 是纯日志投影不知道凭据——
+  // query 层负责用凭据验证覆写它；占位值永不下山（busy 判别路径只看 kind）
+  if (end.status === 'completed') {return { kind: 'completed', answer: end.answer ?? '', confirmed: false }}
   const errorKind = end.error?.kind ?? 'invalid'
   const message = end.error?.message ?? ''
   return end.status === 'interrupted'
-    ? { kind: 'interrupted', errorKind, message }
-    : { kind: 'failed', errorKind, message }
+    ? { kind: 'interrupted', errorKind, message, confirmed: false }
+    : { kind: 'failed', errorKind, message, confirmed: false }
 }
 
 /** 有未收官的轮次（turn/start 无 turn/end）吗——有则禁止开新轮：
@@ -166,6 +179,15 @@ export function createSessionStore(deps: SessionStoreDeps): {
     const reserved = ['model', 'messages', 'system', 'tools'].filter((k) => options !== undefined && k in options)
     if (reserved.length > 0) {
       throw new SubmitError('invalid', `options 含保留键（${reserved.join(', ')}）：模型/上下文/工具由 store 绑定，问题由 input 承载`)
+    }
+    // 序列化性预验：不可序列化的请求选项（BigInt 等）是参数错误不是存储故障——
+    // 在信任边界拒绝，免得它流到首刷里被报成 storage（V9b）
+    if (options !== undefined) {
+      try {
+        JSON.stringify(options)
+      } catch (err) {
+        throw new SubmitError('invalid', 'options 不可序列化为 JSON：参数错误而非存储故障', { cause: err })
+      }
     }
     if (signal?.aborted) {
       throw new SubmitError('cancelled', '提交前已取消：不创建新轮')
@@ -295,7 +317,12 @@ export function createSessionStore(deps: SessionStoreDeps): {
         acceptLock.release()
         // 首刷失败：零副作用（#25 门控保证模型零调用、工具零执行）。
         // 不重写历史、不自动续跑——同号重验安全，下一次显式提交可以重新接收
-        throw new SubmitError('storage', `接收失败：${err instanceof Error ? err.message : String(err)}`)
+        throw new SubmitError('storage', `接收失败：${err instanceof Error ? err.message : String(err)}`, {
+          cause: err,
+          ...(typeof (err as { durableSeq?: unknown }).durableSeq === 'number'
+            ? { durableSeq: (err as { durableSeq: number }).durableSeq }
+            : {}),
+        })
       }
       acceptLock.release()
       return { kind: 'accepted', turn }
@@ -327,7 +354,21 @@ export function createSessionStore(deps: SessionStoreDeps): {
       // 撕裂尾是不透明的：目标轮的 start 可能就在未完字节里——报 unknown 是假装证实了缺席
       return { kind: 'untrusted', reason: '日志尾部撕裂：无法确认该轮的缺席' }
     }
-    return projected
+    if (projected.kind !== 'completed' && projected.kind !== 'failed' && projected.kind !== 'interrupted') {
+      return projected
+    }
+    // 凭据验证：终态 seq 在确认界内且前缀哈希吻合才算 confirmed——
+    // 推理链：凭据吻合 ⟹ 写者曾真实完成覆盖该终态的 fsync ⟹ 字节真持久。
+    // 确认界只前移：T2 启动不使 T1 降级（凭据仍停在 T1 的 seq 时 T1 依旧 confirmed）
+    const end = scan.events.filter((e) => e.type === 'turn/end' && e.turnId === turnId).at(-1)
+    let confirmed = false
+    if (end) {
+      const credential = await readCredential(dir, sessionId)
+      if (credential && end.seq <= credential.terminalSeq) {
+        confirmed = await verifyCredential(credential, logPath(dir, sessionId))
+      }
+    }
+    return { ...projected, confirmed }
   }
 
   return { submit, query }

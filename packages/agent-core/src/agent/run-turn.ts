@@ -177,7 +177,11 @@ export function runTurn(deps: LoopDeps): TurnHandle {
       delete state.callId
       tap.close()
       if (!wasAccepted) {
-        acceptReject(new Error('轮次未被接收：turn/start 从未确认持久（零副作用，同号重验安全）'))
+        const rejection = new Error(
+          `轮次未被接收：turn/start 从未确认持久（零副作用，同号重验安全）${storageFailure ? `；存储失败：${storageFailure}` : ''}`,
+        ) as Error & { durableSeq: number }
+        rejection.durableSeq = log.durableSeq // 第一手真相：此时日志的确认界就是调用方需要的答案
+        acceptReject(rejection)
       }
     }
   })()

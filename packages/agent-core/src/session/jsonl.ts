@@ -9,10 +9,11 @@
 // 所以开卷扫描的判决是二值的——clean（完整可信前缀，含真不存在）或
 // untrusted（残片/坏行/跳号/读取失败）。untrusted 一律拒绝新写：
 // 本票不截断、不补终态，区分可隔离尾片与必须只读的损坏是 #27 的事。
-import { mkdir, open, readFile } from 'node:fs/promises'
+import { mkdir, open, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { FileHandle } from 'node:fs/promises'
 import { parseEventLine, serializeEvent, type NewSessionEvent, type SessionEvent } from './events.js'
+import { hashPrefix, publishCredential, type ConfirmedCredential } from './confirmed.js'
 import { StorageError, type SessionLog } from './memory.js'
 
 /** 可注入的 IO 边界：测试用可控实现模拟暂停/失败/短写，生产用真实磁盘。
@@ -23,12 +24,16 @@ export type JsonlIo = {
   open: (filePath: string) => Promise<FileHandle>
   write: (handle: FileHandle, data: Buffer) => Promise<{ bytesWritten: number }>
   fsync: (handle: FileHandle) => Promise<unknown>
+  /** 发布持久化凭据：默认实现是临时文件+fsync+原子 rename。
+      进 io 边界是因为「发布失败不发 done」必须用注入故障确定性验收 */
+  publishCredential: (credential: ConfirmedCredential, dir: string) => Promise<unknown>
 }
 
 const realIo: JsonlIo = {
   open: (filePath) => open(filePath, 'a'),
   write: (handle, data) => handle.write(data),
   fsync: (handle) => handle.sync(),
+  publishCredential: (credential, dir) => publishCredential(credential, dir),
 }
 
 export type JsonlLogDeps = {
@@ -140,6 +145,9 @@ export async function createJsonlLog({ dir, sessionId, io = realIo }: JsonlLogDe
     throw new Error(`拒绝写入：日志尾部有 ${scan.trailingBytes} 字节撕裂残片（崩溃现场），恢复之前不在不明现场上施工`)
   }
   const stored: SessionEvent[] = [...scan.events]
+  // 初始字节数：append-only 保证这份前缀永不移动——凭据 byteBoundary 的基准。
+  // 扫描与打开之间文件不会变（调用方持写锁）
+  let totalBytes = await stat(filePath).then((s) => s.size, () => 0)
   const handle = await io.open(filePath)
 
   let pending = '' // 已接受未落盘的行
@@ -190,6 +198,29 @@ export async function createJsonlLog({ dir, sessionId, io = realIo }: JsonlLogDe
       throw latchFailure(err)
     }
     syncMs += performance.now() - start
+    totalBytes += bytes.length
+    // turn/end 持久化凭据：批次含终态时先发布凭据才算 sync 完成——
+    // 「发布失败不发 done」由这层保证：凭据缺席时 loop 的 done 闸就是失败的 sync。
+    // byteBoundary=当前文件总字节：turn/end 恒为轮次最后一条记录（终结后无追加），
+    // 即便批内更靠后的内容存在也不影响正确性——验证是按前缀的。
+    // 凭据只随更新的终态前移：T2 启动不使 T1 降级（append-only 旧字节永不移动）
+    const batchTerminal = stored.slice(durable).filter((e) => e.type === 'turn/end').at(-1)
+    if (batchTerminal) {
+      try {
+        const credential: ConfirmedCredential = {
+          v: 1,
+          sessionId,
+          terminalSeq: batchTerminal.seq,
+          byteBoundary: totalBytes,
+          prefixSha256: await hashPrefix(filePath, totalBytes),
+        }
+        await io.publishCredential(credential, dir)
+      } catch (err) {
+        // 发布失败=sync 失败：终态字节虽已 fsync（不回滚、不假装没写），
+        // 但「已确认保存」的证据缺席——闩锁如实上报，恢复（#27）会补发凭据
+        throw latchFailure(err)
+      }
+    }
     durable = stored.length
   }
 

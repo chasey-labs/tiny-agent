@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import type { JsonlIo } from './jsonl.js'
+import { publishCredential, readCredential } from './confirmed.js'
 import { createSessionStore, SubmitError, type Submission } from './session.js'
 import { until } from './controllable.js'
 
@@ -50,12 +51,17 @@ function controllableIo() {
   let writeFailure: Error | null = null
   let openHeld = false
   const openWaiters: (() => void)[] = []
+  let publishFailure: Error | null = null
   const io: JsonlIo = {
     open: async (p) => {
       if (openHeld) {
         await new Promise<void>((r) => openWaiters.push(r))
       }
       return realOpen(p, 'a')
+    },
+    publishCredential: (c, d) => {
+      if (publishFailure) {throw publishFailure}
+      return publishCredential(c, d)
     },
     write: (h, d) => {
       if (writeFailure) {throw writeFailure}
@@ -82,6 +88,7 @@ function controllableIo() {
     failWrite: () => { writeFailure = new Error('写失败') },
     holdOpen: () => { openHeld = true },
     resumeOpen: () => { openHeld = false; for (const w of openWaiters.splice(0)) {w()} },
+    failPublish: () => { publishFailure = new Error('凭据发布失败') },
   }
 }
 
@@ -405,6 +412,7 @@ describe('session 短写故障矩阵（review-gate V7 加码）', () => {
   const stuckShortWriteIo = (keyword: string) => {
     const io: JsonlIo = {
       open: (p) => realOpen(p, 'a'),
+    publishCredential: (c, d) => publishCredential(c, d),
       write: async (h, d) => {
         if (d.toString('utf8').includes(keyword)) {
           const part = d.subarray(0, 40)
@@ -442,5 +450,138 @@ describe('session 短写故障矩阵（review-gate V7 加码）', () => {
     // turn/end 写不完整 → durableSeq 不含终态 → 诚实报 storage_error，
     // 绝不拿没落盘的答案说 completed（评审实测的原缺陷形态）
     expect(outcome.status).toBe('storage_error')
+  })
+})
+
+describe('session 持久化凭据（#27 验收②：confirmed vs observed）', () => {
+  it('正常完成：凭据发布，query 报 confirmed=true；凭据文件可独立验证', async () => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [] })
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    await turn.outcome
+
+    const q = await store.query(S1, T1)
+    expect(q).toMatchObject({ kind: 'completed', confirmed: true })
+    // 凭据文件真实存在且形状合法
+    const cred = await readCredential(dir, S1)
+    expect(cred).not.toBeNull()
+    expect(cred?.sessionId).toBe(S1)
+  })
+
+  it('终同步暂停时并发查询：读到 completed 但 confirmed=false（observed 非确认）', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+
+    // 确定性时序：提交前放行 1 次——接收闸消耗后终局闸必然挂起，
+    // 不依赖「测试续跑比泵快」的微任务排序侥幸
+    ctl.allow(1)
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    await until(() => ctl.fsyncCount() >= 2) // 终批 sync 在途卡住（无工具轮次共 2 闸：接收闸+终局闸）
+    // 更稳的判据：等到最后一次 fsync 调用出现（终批）。此处直接查询——
+    // 写者还没确认，读者读到字节也不能算 confirmed
+    const q = await store.query(S1, T1)
+    if (q.kind === 'completed') {
+      expect(q.confirmed).toBe(false) // observed：读到了但没有持久性证据
+    } else {
+      // 终批还没落进可读区也是合法时序——那必须是 unfinished 而非 confirmed completed
+      expect(q.kind).toBe('unfinished')
+    }
+    ctl.resume()
+    await turn.outcome
+    // 完成后：凭据就位，confirmed 升级
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+  })
+
+  it('凭据发布失败：outcome 报 storage_error 而非 completed（发布失败不发 done），终态字节不回滚', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    ctl.failPublish()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    const outcome = await turn.outcome
+    // 发布失败=sync 失败：不能拿没有证据的终态报 completed
+    expect(outcome.status).toBe('storage_error')
+    // 字节不回滚：turn/end 仍在日志里（诚实性——写了就是写了），但查询只报 observed
+    const q = await store.query(S1, T1)
+    expect(q).toMatchObject({ kind: 'completed', confirmed: false })
+  })
+
+  it('T2 启动不使 T1 降级：新轮在飞时 T1 仍 confirmed；T2 完成后双双 confirmed', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+
+    const t1 = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q1' }))
+    await t1.outcome
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+
+    // T2 在飞（卡首次 sync）：凭据仍停在 T1——T1 不降级
+    ctl.allow(0)
+    const t2pending = store.submit({ sessionId: S1, turnId: T2, input: 'q2' })
+    await until(() => ctl.fsyncCount() >= 3) // T1 两闸 + T2 接收闸在途
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+
+    ctl.resume()
+    const t2 = accepted(await t2pending)
+    await t2.outcome
+    // T2 完成：凭据前移覆盖两者
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+    expect(await store.query(S1, T2)).toMatchObject({ kind: 'completed', confirmed: true })
+  })
+
+  it('查询不占锁不挡新提交：轮次在飞时查询自如，后续提交不受影响', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+
+    ctl.allow(1) // 首刷放行，之后挂起——轮次在飞
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    // 飞行中查询：unfinished 如实——且查询本身不持锁，不干扰写者
+    const q = await store.query(S1, T1)
+    // 在飞查询：write 先于 fsync——终态字节可能已可读（completed 但必为 unconfirmed），
+    // 也可能还没落笔（unfinished）。两种都合法；关键承诺是查询返回了且不持锁
+    if (q.kind === 'completed') {
+      expect(q.confirmed).toBe(false)
+    } else {
+      expect(q.kind).toBe('unfinished')
+    }
+    ctl.resume()
+    await turn.outcome
+    const t2 = accepted(await store.submit({ sessionId: S1, turnId: T2, input: 'q2' }))
+    await t2.outcome
+    expect(model.requests.length).toBe(2)
+  })
+})
+
+describe('session V9b 错误通道', () => {
+  it('不可序列化 options 是 invalid 不是 storage：参数错误不进存储通道', async () => {
+    const dir = await tempDir()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: countingModel().callModel, tools: [] })
+    await expect(
+      store.submit({ sessionId: S1, turnId: T1, input: 'q', options: { bad: 10n as unknown as number } }),
+    ).rejects.toMatchObject({ reason: 'invalid' })
+  })
+
+  it('接收失败携带 cause 与 durableSeq：错误可追溯（未知不填 0）', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    ctl.failWrite()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: countingModel().callModel, tools: [], io: ctl.io })
+    try {
+      await store.submit({ sessionId: S1, turnId: T1, input: 'q' })
+      throw new Error('不应到达')
+    } catch (err) {
+      expect(err).toMatchObject({ reason: 'storage' })
+      expect((err as { cause?: unknown }).cause).toBeDefined()
+      // 写失败什么都没存上：durableSeq=0 是确知的值，应该填
+      expect((err as { durableSeq?: number }).durableSeq).toBe(0)
+    }
   })
 })
