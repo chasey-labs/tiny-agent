@@ -45,6 +45,10 @@ function toolTurnModel() {
           message: { role: 'assistant', content: [{ type: 'tool_use', id: 'call1', name: 'effect-tool', input: {} }] as ContentBlock[] },
         }
       } else {
+        // 第二次被调 = 工具结果批已 sync 落盘（loop 次序保证）、轮次未收官——
+        // 时点 C 的精确杀生点。报到后阻塞：结局由父进程决定
+        send({ phase: 'model-step-2' })
+        await new Promise<void>(() => {})
         yield {
           type: 'finish', stopReason: 'end_turn',
           message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] as ContentBlock[] },

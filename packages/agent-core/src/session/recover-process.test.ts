@@ -104,6 +104,32 @@ describe('recover 跨进程：三时点强杀', () => {
     expect(await counterLines(counter)).toBe(1) // 恢复绝不重复执行——计数不多不少
   }, 30000)
 
+  it('时点 C：结果落盘后、收官前杀——已落盘不动，只补收官不补缺', async () => {
+    const dir = await tempDir()
+    const counter = join(dir, 'counter.txt')
+    await writeFile(counter, '')
+    const holder = spawn(dir, 'tool-holder', S1, T1, counter, true)
+    await waitPhase(holder, 'tool-reached')
+    holder.proc.send?.({ cmd: 'release', gate: 1 })
+    await waitPhase(holder, 'tool-effect-done')
+    holder.proc.send?.({ cmd: 'release', gate: 2 }) // 工具正常返回——结果批落盘
+    await waitPhase(holder, 'model-step-2') // 结果已 sync（loop 次序）、收官未至
+    signalChild(holder, 'SIGKILL')
+    await holder.exited
+
+    expect(await counterLines(counter)).toBe(1)
+
+    expect(await recoverOnce(dir, S1, counter)).toMatchObject({ kind: 'ready' })
+    const events = await eventsOf(dir, S1)
+    // 原结果就是事实：有且只有一条结果，且是原版——内容是工具真返回的 tool-ok，
+    // 无 state 配平标记（state 仅存在于补缺结果）——恢复一个字节都没动它
+    const results = events.filter((e) => e.type === 'tool/result')
+    expect(results.length).toBe(1)
+    expect(results[0]).toMatchObject({ content: 'tool-ok', isError: false })
+    expect((results[0] as { state?: string }).state).toBeUndefined()
+    expect(events.filter((e) => e.type === 'turn/end').length).toBe(1)
+  }, 30000)
+
   it('恢复一半再杀：补缺 sync 在途崩——重入恢复恰好一次收官', async () => {
     const dir = await tempDir()
     const counter = join(dir, 'counter.txt')
