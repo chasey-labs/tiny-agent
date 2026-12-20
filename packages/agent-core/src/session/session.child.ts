@@ -5,6 +5,7 @@
 import { open } from 'node:fs/promises'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import type { JsonlIo } from './jsonl.js'
+import { publishCredential } from './confirmed.js'
 import { createSessionStore } from './session.js'
 
 const [mode, dir, sessionId, turnId, input] = process.argv.slice(2)
@@ -40,6 +41,7 @@ if (mode === 'holder') {
   })
   const io: JsonlIo = {
     open: (p) => open(p, 'a'),
+    publishCredential: (c, d) => publishCredential(c, d),
     write: (h, d) => h.write(d),
     fsync: async (h) => {
       send({ phase: 'fsync-inflight' })

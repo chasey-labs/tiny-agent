@@ -50,8 +50,10 @@ const textOf = (content: ContentBlock[], type: 'text' | 'thinking'): string =>
 export function projectHistory(events: readonly SessionEvent[]): TurnView[] {
   const turns: TurnView[] = []
   let current: TurnView | undefined
-  /** callId → 卡片（跨 step 理论上不唯一，但同轮内 id 唯一已由适配层保证） */
+  /** (stepId, callId) → 卡片：跨步复用同一 callId 是合法协议行为（provider 每步重新编号），
+      裸 callId 键会让步 2 的补缺结果命中步 1 的卡——成功被覆盖成错误（P2-history） */
   const cards = new Map<string, Extract<HistoryItem, { kind: 'tool' }>>()
+  const keyOf = (stepId: number, callId: string) => `${stepId}/${callId}`
 
   for (const event of events) {
     switch (event.type) {
@@ -88,13 +90,13 @@ export function projectHistory(events: readonly SessionEvent[]): TurnView[] {
           input: event.input,
           status: 'running',
         }
-        cards.set(event.callId, card)
+        cards.set(keyOf(event.stepId, event.callId), card)
         current.items.push(card)
         break
       }
       case 'tool/result': {
         if (!current) {break}
-        const card = cards.get(event.callId)
+        const card = cards.get(keyOf(event.stepId, event.callId))
         if (card) {
           card.status = event.isError ? 'error' : 'done'
           card.output = event.content
@@ -110,7 +112,7 @@ export function projectHistory(events: readonly SessionEvent[]): TurnView[] {
             output: event.content,
           }
           current.items.push(orphan)
-          cards.set(event.callId, orphan)
+          cards.set(keyOf(event.stepId, event.callId), orphan)
         }
         break
       }

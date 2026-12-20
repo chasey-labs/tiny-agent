@@ -3,7 +3,7 @@
 // 不存鉴权信息；思考签名只为协议回传保留，投影给 UI 时剥掉
 // 序列化对（serializeEvent/parseEventLine）也住在这里：格式知识与类型同源，
 // 版本演进时类型与编码不会脱节——索引（seq/turnId 检索）永远能从日志重建
-import type { AssistantMessage } from '@tiny-agent/provider/types'
+import type { AssistantMessage, ContentBlock } from '@tiny-agent/provider/types'
 
 type Base = {
   /** 由日志在追加时分配，从 1 连续递增 */
@@ -57,8 +57,7 @@ export type SessionEvent =
       truncated?: boolean
       originalBytes?: number
       modelBytes?: number
-      /** 配平标记：仅取消收官的补齐结果。not_started=从未执行；unknown=已开始但结局不明。
-          缺省=正常结局。机器可读因为 UI 要区分两者（C7），编码进 content 是糊弄 */
+      /** 取消、失败或恢复时补齐的结果。not_started=从未执行；unknown=已开始但结局不明。 */
       state?: 'not_started' | 'unknown'
     })
   | (Base & {
@@ -82,6 +81,9 @@ export function isValidId(id: string): boolean {
   return UUID_V4.test(id)
 }
 
+export const textOfMessage = (content: ContentBlock[]): string =>
+  content.filter((block) => block.type === 'text').map((block) => block.text).join('')
+
 // ── JSONL 线格式 ────────────────────────────────────────────────
 // 每行一个完整事件 JSON，外加 v（格式版本）。恢复（#27）按行解析、
 // 按 seq 校验连续性；版本不一致的行拒绝沉默吞掉——诚实报坏。
@@ -94,34 +96,60 @@ export function serializeEvent(event: SessionEvent): string {
   return JSON.stringify({ v: EVENT_LINE_VERSION, ...event })
 }
 
-const EVENT_TYPES = new Set([
-  'turn/start', 'step/start', 'assistant/message', 'tool/start', 'tool/result', 'turn/end',
-])
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
 
-const TURN_END_STATUSES = new Set(['completed', 'failed', 'interrupted'])
+const isIndex = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 
-/** 语义形状校验：查重/未收官/终局投影赖以生存的字段必须是真。
-    不是完整 schema 校验（载荷深结构是投影层的解读自由），
-    但事件类型闭集与投影依赖字段一字节损坏都不能放行——
-    「turn/stort」是合法 JSON 但等于历史不存在，拿它当 clean 会让同号被执行两次 */
-function hasEventShape(rec: Record<string, unknown>): boolean {
-  if (typeof rec.type !== 'string' || !EVENT_TYPES.has(rec.type)) {return false}
-  if (typeof rec.sessionId !== 'string' || typeof rec.turnId !== 'string') {return false}
+const isDuration = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+
+function isBlock(block: unknown): block is ContentBlock {
+  if (!isRecord(block)) {return false}
+  switch (block.type) {
+    case 'text':
+      return typeof block.text === 'string'
+    case 'thinking':
+      return typeof block.thinking === 'string'
+        && (block.signature === undefined || typeof block.signature === 'string')
+    case 'tool_use':
+      return typeof block.id === 'string' && block.id !== '' && typeof block.name === 'string' && 'input' in block
+    default:
+      return false
+  }
+}
+
+/** 只校验单行能证明的事实；跨行的轮次、步骤和调用关系由扫描器校验。 */
+function hasEventShape(rec: unknown): rec is SessionEvent & { v: number } {
+  if (!isRecord(rec) || rec.v !== EVENT_LINE_VERSION || !isIndex(rec.seq) || rec.seq === 0
+    || typeof rec.ts !== 'string' || typeof rec.sessionId !== 'string'
+    || typeof rec.turnId !== 'string' || !isValidId(rec.turnId)) {return false}
   switch (rec.type) {
     case 'turn/start':
       return typeof rec.input === 'string'
     case 'step/start':
-      return typeof rec.stepId === 'number' && typeof rec.model === 'string'
+      return isIndex(rec.stepId) && typeof rec.model === 'string'
+        && isIndex(rec.historyCutoffSeq) && rec.historyCutoffSeq < rec.seq
+        && Array.isArray(rec.tools) && isRecord(rec.options)
     case 'assistant/message':
-      return typeof rec.stepId === 'number' && typeof rec.stopReason === 'string'
-        && typeof rec.message === 'object' && rec.message !== null
+      return isIndex(rec.stepId) && typeof rec.stopReason === 'string'
+        && isRecord(rec.message) && rec.message.role === 'assistant'
+        && Array.isArray(rec.message.content) && rec.message.content.every(isBlock)
+        && isDuration(rec.durationMs) && (rec.firstTextMs === null || isDuration(rec.firstTextMs))
     case 'tool/start':
-      return typeof rec.stepId === 'number' && typeof rec.callId === 'string' && typeof rec.name === 'string'
+      return isIndex(rec.stepId) && typeof rec.callId === 'string' && typeof rec.name === 'string' && 'input' in rec
     case 'tool/result':
-      return typeof rec.stepId === 'number' && typeof rec.callId === 'string'
+      return isIndex(rec.stepId) && typeof rec.callId === 'string' && isDuration(rec.durationMs)
         && typeof rec.name === 'string' && typeof rec.content === 'string' && typeof rec.isError === 'boolean'
+        && (rec.state === undefined || (rec.isError && (rec.state === 'unknown' || rec.state === 'not_started')))
+        && (rec.truncated === undefined || typeof rec.truncated === 'boolean')
+        && (rec.originalBytes === undefined || isIndex(rec.originalBytes))
+        && (rec.modelBytes === undefined || isIndex(rec.modelBytes))
     case 'turn/end':
-      return typeof rec.status === 'string' && TURN_END_STATUSES.has(rec.status)
+      if (rec.status === 'completed') {return typeof rec.answer === 'string' && rec.error === undefined}
+      return (rec.status === 'failed' || rec.status === 'interrupted') && rec.answer === undefined
+        && isRecord(rec.error) && typeof rec.error.kind === 'string' && typeof rec.error.message === 'string'
     default:
       return false
   }
@@ -139,12 +167,8 @@ export function parseEventLine(line: string): SessionEvent | null {
   } catch {
     return null
   }
-  if (typeof raw !== 'object' || raw === null) {return null}
-  const rec = raw as Record<string, unknown>
-  if (rec.v !== EVENT_LINE_VERSION) {return null}
-  if (typeof rec.seq !== 'number') {return null}
-  if (!hasEventShape(rec)) {return null}
-  const { v: _v, ...event } = rec
+  if (!hasEventShape(raw)) {return null}
+  const { v: _v, ...event } = raw
   void _v
-  return event as unknown as SessionEvent
+  return event
 }

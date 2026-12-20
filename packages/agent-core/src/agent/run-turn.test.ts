@@ -8,7 +8,8 @@ import type { AgentEvent } from '@tiny-agent/shared'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import { runTurn, type TurnHandle } from './run-turn.js'
 import { createControllableLog, until } from '../session/controllable.js'
-import type { LoopTool, ToolCall, ToolResult } from './loop.js'
+import { createMemoryLog } from '../session/memory.js'
+import { runLoop, type LoopTool, type ToolCall, type ToolResult } from './loop.js'
 
 const finishWith = (stopReason: string, content: ContentBlock[]): ModelEvent => ({
   type: 'finish',
@@ -267,10 +268,41 @@ describe('runTurn 取消的边界与配平规则', () => {
     })
     const outcome2 = await second.outcome
 
+    expect(second.sessionId).toBe(first.sessionId)
+    expect(second.turnId).not.toBe(first.turnId)
     expect(outcome2).toMatchObject({ status: 'completed', answer: '第二个答案' })
     // 第二轮的模型输入包含配平结果文本（配对闭合的证据：模型知道结局不明）
     const wire = JSON.stringify(answer2.requests[0])
     expect(wire).toContain('结局不明')
+  })
+
+  it('同一内存日志显式切换会话不串历史，混合后必须明确选择会话', async () => {
+    const model = modelScript([
+      instantStream([finishWith('end_turn', [{ type: 'text', text: '旧会话的回答' }])]),
+      instantStream([finishWith('end_turn', [{ type: 'text', text: '另一个回答' }])]),
+    ])
+    const log = createMemoryLog()
+    expect(log.sessionId).toBeUndefined()
+    const deps = { request: REQUEST, callModel: model.callModel, tools: [], log }
+    const first = runTurn(deps)
+    expect((await first.outcome).status).toBe('completed')
+    expect(log.sessionId).toBe(first.sessionId)
+    const second = runTurn({
+      ...deps,
+      request: { ...REQUEST, messages: [{ role: 'user', content: '另一个问题' }] },
+      sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', turnId: first.turnId,
+    })
+    expect((await second.outcome).status).toBe('completed')
+    expect(model.requests[1]).toMatchObject({ messages: [{ role: 'user', content: '另一个问题' }] })
+    expect(log.sessionId).toBeUndefined()
+
+    const before = log.lastSeq
+    expect(() => runTurn(deps)).toThrow(/sessionId/)
+    const loop = runLoop(deps)
+    expect(await loop.next()).toMatchObject({ value: { type: 'error', kind: 'invalid' } })
+    expect((await loop.next()).done).toBe(true)
+    expect(log.lastSeq).toBe(before)
+    expect(model.requests).toHaveLength(2)
   })
 
   it('构造时已中止的外部信号：步顶停点在首次推进即收口，模型请求真的 0 次', async () => {
@@ -400,6 +432,79 @@ describe('runTurn 内存快照与竞速规则', () => {
 // ── #26 验收：接收确证与终局投影 ────────────────────────────────
 // accepted 是持久化事实（首次 sync 成功 ⟺ turn/start 落盘），不是注册表事实；
 // outcome 只投影本轮且 seq ≤ durableSeq 的终态——两个已实测串味案例在此钉死
+
+
+describe('runTurn 补缺配对正确性（#27 验收①：跨步同号/步数上限）', () => {
+  it('max_tokens 带未执行的调用：先记 not_started 再失败收官，工具零调用', async () => {
+    const tool = fakeTool(okExecute)
+    const { callModel } = modelScript([instantStream([finishWith('max_tokens', [toolUse('C1')])])])
+    const turn = runTurn({ request: REQUEST, callModel, tools: [tool] })
+    expect(await turn.outcome).toMatchObject({ status: 'failed', kind: 'invalid' })
+    expect(tool.calls).toHaveLength(0)
+    expect(turn.log.events.slice(-2)).toMatchObject([
+      {
+        type: 'tool/result', stepId: 1, callId: 'C1', isError: true, state: 'not_started',
+        content: expect.stringContaining('本轮失败终结'),
+      },
+      { type: 'turn/end', status: 'failed', error: { kind: 'invalid' } },
+    ])
+  })
+
+  it('跨步骤复用同一 callId：步 2 的缺口不被步 1 的结果顶账（配平按四级配对）', async () => {
+    // 步 1 的 C1 正常执行出结果；步 2 的 C1 已声明（assistant/message 落账）
+    // 但工具执行前取消——若配平按整个轮次的 callId 匹配，步 1 的结果会替步 2 顶账，
+    // 缺口留在日志里：下一轮 buildContext 配对腐败，会话永久拒绝请求
+    const tool = fakeTool(okExecute)
+    let handle!: TurnHandle
+    const { callModel } = modelScript([
+      // 步 1：调 C1——正常完成
+      instantStream([finishWith('tool_use', [toolUse('C1')])]),
+      // 步 2：又调 C1（跨步复用同号）。finish 产出前先取消——
+      // 落点精确：assistant/message 落账后、「工具执行前」停点收口
+      () =>
+        (async function* (): AsyncGenerator<ModelEvent, void, void> {
+          handle.cancel()
+          yield finishWith('tool_use', [toolUse('C1')])
+        })(),
+    ])
+    handle = runTurn({ request: REQUEST, callModel, tools: [tool] })
+    const outcome = await handle.outcome
+
+    expect(outcome.status).toBe('interrupted')
+    expect(tool.calls.length).toBe(1) // 只有步 1 的 C1 执行过
+    const results = toolResults(handle)
+    const step2Fill = results.find((r) => r.type === 'tool/result' && r.stepId === 2 && r.callId === 'C1')
+    expect(step2Fill).toBeDefined() // 步 2 的 C1 必须有补缺——不被步 1 顶账
+    if (step2Fill?.type === 'tool/result') {
+      expect(step2Fill.state).toBe('not_started') // 步 2 的 C1 从未执行
+    }
+    // 步 1 的真实结果不受影响、不重复补缺
+    expect(results.filter((r) => r.type === 'tool/result' && r.stepId === 1).length).toBe(1)
+    expect(endRecords(handle).length).toBe(1)
+  })
+
+  it('步数上限收官也配平：maxSteps 用尽时未执行的调用补 not_started，不留腐败', async () => {
+    // 模型每次都要求调工具——两轮请求后触上限。第二批调用从未执行，
+    // 不配平则缺口永存：这不是假设场景，step_limit 是正常收官路径
+    const tool = fakeTool(okExecute)
+    const { callModel } = modelScript([
+      instantStream([finishWith('tool_use', [toolUse('C1')])]),
+      instantStream([finishWith('tool_use', [toolUse('C2')])]),
+    ])
+    const handle = runTurn({ request: REQUEST, callModel, tools: [tool], maxSteps: 2 })
+    const outcome = await handle.outcome
+
+    expect(outcome).toMatchObject({ status: 'failed', kind: 'step_limit' })
+    expect(tool.calls.length).toBe(1) // 只有第一批执行了
+    const results = toolResults(handle)
+    const c2fill = results.find((r) => r.type === 'tool/result' && r.callId === 'C2')
+    expect(c2fill).toBeDefined() // C2 必须有补缺——否则下一轮永久拒绝
+    if (c2fill?.type === 'tool/result') {
+      expect(c2fill.state).toBe('not_started')
+      expect(c2fill.isError).toBe(true)
+    }
+  })
+})
 
 describe('runTurn 接收确证（accepted）', () => {
   it('正常运行：accepted 在首次 sync 成功处解决，早于终局', async () => {

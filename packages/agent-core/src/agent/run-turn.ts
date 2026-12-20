@@ -6,8 +6,8 @@
 //   · 内存快照：phase/stepId/callId/stopRequestedAt——取消期间仍能定位原步骤
 // 持久化恢复（B6）之前快照只在内存；它是 runTurn 的公开事实，不是私有黑盒。
 import type { AgentEvent } from '@tiny-agent/shared'
-import { createMemoryLog, type SessionLog } from '../session/memory.js'
-import { runLoop, type LoopDeps } from './loop.js'
+import { createMemoryLog, StorageError, type SessionLog } from '../session/memory.js'
+import { defaultSessionId, runLoop, type LoopDeps } from './loop.js'
 
 /** 内存快照：取消/恢复期间定位本轮在哪。phase 词汇与 loop 的通报对齐 */
 export type TurnSnapshot = {
@@ -27,7 +27,7 @@ export type TurnOutcome =
   | { status: 'completed'; answer: string }
   | { status: 'failed'; kind: string; message: string }
   | { status: 'interrupted'; kind: string; message: string }
-  | { status: 'storage_error'; durableSeq: number; message: string }
+  | { status: 'storage_error'; durableSeq: number; message: string; cause?: StorageError }
 
 export type TurnHandle = {
   /** 事件分接：缓冲回放 + 实时。单消费者——多订阅是 C 组订阅接口的事 */
@@ -99,7 +99,8 @@ export function runTurn(deps: LoopDeps): TurnHandle {
   const tap = new EventTap()
   const log = deps.log ?? createMemoryLog()
   // 编号在 runTurn 层钉死而不是留给 loop 自配：outcome 投影与接收确证都要按它过滤
-  const sid = deps.sessionId ?? crypto.randomUUID()
+  const sid = deps.sessionId ?? defaultSessionId(log)
+  if (sid === undefined) {throw new TypeError('日志没有唯一会话，请显式指定 sessionId')}
   const tid = deps.turnId ?? crypto.randomUUID()
 
   // 接收确证：onAccepted 由 loop 在首次 sync 成功处同步触发——
@@ -177,7 +178,11 @@ export function runTurn(deps: LoopDeps): TurnHandle {
       delete state.callId
       tap.close()
       if (!wasAccepted) {
-        acceptReject(new Error('轮次未被接收：turn/start 从未确认持久（零副作用，同号重验安全）'))
+        acceptReject(new StorageError(
+          `轮次未被接收：turn/start 从未确认持久（零副作用，同号重验安全）${storageFailure ? `；存储失败：${storageFailure}` : ''}`,
+          log.durableSeq,
+          log.failure ? { cause: log.failure, phase: log.failure.phase } : undefined,
+        ))
       }
     }
   })()
@@ -189,6 +194,10 @@ export function runTurn(deps: LoopDeps): TurnHandle {
   //     不能报 completed，那是拿未保存的答案说谎）
   //   存储失败独立成态——既不回退上一轮也不伪装 interrupted：取消和存储失败是两种终局
   const outcome: Promise<TurnOutcome> = pumpDone.then(() => {
+    // 日志同步后仍可能发布凭据失败。此时 durableSeq 已覆盖终态，也不能报告完成。
+    if (storageFailure !== null) {
+      return { status: 'storage_error', durableSeq: log.durableSeq, message: storageFailure, cause: log.failure ?? undefined }
+    }
     const end = log.events
       .filter((e) => e.type === 'turn/end' && e.sessionId === sid && e.turnId === tid && e.seq <= log.durableSeq)
       .at(-1)
@@ -201,9 +210,6 @@ export function runTurn(deps: LoopDeps): TurnHandle {
       return end.status === 'interrupted'
         ? { status: 'interrupted', kind, message } as const
         : { status: 'failed', kind, message } as const
-    }
-    if (storageFailure !== null) {
-      return { status: 'storage_error', durableSeq: log.durableSeq, message: storageFailure }
     }
     return { status: 'interrupted', kind: 'interrupted', message: '轮次无终局记录（机制异常）' }
   })

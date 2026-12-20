@@ -1,13 +1,15 @@
 // session.test.ts - #26 验收：每个会话一个写入者，每个已接收的轮次最多启动一次
 // 进程内覆盖协调逻辑矩阵（真实 flock 文件 + 真实 jsonl + 假模型）；
 // 跨进程语义（SIGSTOP/SIGKILL/重启重验）在 session-child 套件
-import { mkdir, mkdtemp, open as realOpen, readFile, rm, writeFile } from 'node:fs/promises'
-import { appendFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import fs, { appendFile, mkdir, mkdtemp, open as realOpen, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ContentBlock, ModelEvent, ModelInput } from '@tiny-agent/provider/types'
 import type { JsonlIo } from './jsonl.js'
+import { credentialPath, publishCredential, readCredential } from './confirmed.js'
 import { createSessionStore, SubmitError, type Submission } from './session.js'
 import { until } from './controllable.js'
 
@@ -50,12 +52,17 @@ function controllableIo() {
   let writeFailure: Error | null = null
   let openHeld = false
   const openWaiters: (() => void)[] = []
+  let publishFailure: Error | null = null
   const io: JsonlIo = {
     open: async (p) => {
       if (openHeld) {
         await new Promise<void>((r) => openWaiters.push(r))
       }
       return realOpen(p, 'a')
+    },
+    publishCredential: (c, d) => {
+      if (publishFailure) {throw publishFailure}
+      return publishCredential(c, d)
     },
     write: (h, d) => {
       if (writeFailure) {throw writeFailure}
@@ -82,6 +89,7 @@ function controllableIo() {
     failWrite: () => { writeFailure = new Error('写失败') },
     holdOpen: () => { openHeld = true },
     resumeOpen: () => { openHeld = false; for (const w of openWaiters.splice(0)) {w()} },
+    failPublish: () => { publishFailure = new Error('凭据发布失败') },
   }
 }
 
@@ -405,6 +413,7 @@ describe('session 短写故障矩阵（review-gate V7 加码）', () => {
   const stuckShortWriteIo = (keyword: string) => {
     const io: JsonlIo = {
       open: (p) => realOpen(p, 'a'),
+    publishCredential: (c, d) => publishCredential(c, d),
       write: async (h, d) => {
         if (d.toString('utf8').includes(keyword)) {
           const part = d.subarray(0, 40)
@@ -442,5 +451,367 @@ describe('session 短写故障矩阵（review-gate V7 加码）', () => {
     // turn/end 写不完整 → durableSeq 不含终态 → 诚实报 storage_error，
     // 绝不拿没落盘的答案说 completed（评审实测的原缺陷形态）
     expect(outcome.status).toBe('storage_error')
+  })
+})
+
+describe('session 持久化凭据（#27 验收②：confirmed vs observed）', () => {
+  it.each(['等长改写', '只剩凭据', '坏 JSON', '其他会话', '边界越界', '边界在行中', '序号非整数'])(
+    '凭据冲突（%s）：查询、恢复和新旧轮提交都不采信，文件原样保留',
+    async (mode) => {
+      const dir = await tempDir()
+      const model = countingModel()
+      const store = createSessionStore({ dir, model: 'm', callModel: model.callModel, tools: [] })
+      const first = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'old' }))
+      expect(await first.outcome).toMatchObject({ status: 'completed' })
+      const file = join(dir, 'sessions', `${S1}.jsonl`)
+      const receipt = credentialPath(dir, S1)
+      const proof = await readCredential(dir, S1)
+      if (!proof) {throw new Error('首轮没有发布凭据')}
+      const bytes = await readFile(file)
+      const changed = Buffer.from(bytes.toString().replace('"old"', '"new"'))
+      switch (mode) {
+        case '等长改写':
+          expect(changed).not.toEqual(bytes)
+          expect(changed.length).toBe(bytes.length)
+          await writeFile(file, changed)
+          break
+        case '只剩凭据':
+          await rename(file, `${file}.saved`)
+          break
+        case '坏 JSON':
+          await writeFile(receipt, '{"v":')
+          break
+        case '其他会话':
+          await publishCredential({ ...proof, sessionId: S2 }, dir)
+          await rename(credentialPath(dir, S2), receipt)
+          break
+        case '边界越界':
+          await publishCredential({ ...proof, byteBoundary: bytes.length + 1 }, dir)
+          break
+        case '边界在行中': {
+          const prefix = bytes.subarray(0, -2)
+          const prefixSha256 = createHash('sha256').update(prefix).digest('hex')
+          await publishCredential({ ...proof, byteBoundary: prefix.length, prefixSha256 }, dir)
+          break
+        }
+        case '序号非整数':
+          await publishCredential({ ...proof, terminalSeq: 1.5 }, dir)
+          break
+      }
+      const evidence = await readFile(receipt)
+      expect(await store.query(S1, T1)).toMatchObject({ kind: 'untrusted' })
+      expect(await store.recover(S1)).toMatchObject({ kind: 'read_only' })
+      for (const turnId of [T2, T1]) {
+        await expect(store.submit({ sessionId: S1, turnId, input: 'more' }))
+          .rejects.toMatchObject({ reason: 'untrusted_history' })
+        expect(await store.query(S1, turnId)).toMatchObject({ kind: 'untrusted' })
+      }
+      expect(model.requests).toHaveLength(1)
+      if (mode === '只剩凭据') {
+        await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' })
+      } else {
+        expect(await readFile(file)).toEqual(mode === '等长改写' ? changed : bytes)
+      }
+      expect(await readFile(receipt)).toEqual(evidence)
+    }
+  )
+
+  it('凭据读取失败不等于缺失：提交和恢复报存储错误，原件和尾片不动', async () => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'm', callModel: model.callModel, tools: [] })
+    const first = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    await first.outcome
+    const receipt = credentialPath(dir, S1)
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    await rename(receipt, `${receipt}.saved`)
+    await mkdir(receipt) // readFile 抛 EISDIR，不依赖当前用户的权限
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: false })
+    await expect(store.submit({ sessionId: S1, turnId: T2, input: 'new' })).rejects.toMatchObject({
+      reason: 'storage', cause: { phase: 'open', cause: { code: 'EISDIR' } },
+    })
+    await appendFile(file, '{"v":')
+    const original = await readFile(file)
+    await expect(store.recover(S1)).rejects.toMatchObject({ phase: 'open', cause: { code: 'EISDIR' } })
+    expect(await readFile(file)).toEqual(original)
+    expect(model.requests).toHaveLength(1)
+  })
+
+  it('正常完成：凭据发布，query 报 confirmed=true；凭据文件可独立验证', async () => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [] })
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    await turn.outcome
+
+    const q = await store.query(S1, T1)
+    expect(q).toMatchObject({ kind: 'completed', confirmed: true })
+    // 凭据文件真实存在且形状合法
+    const cred = await readCredential(dir, S1)
+    expect(cred).not.toBeNull()
+    expect(cred?.sessionId).toBe(S1)
+  })
+
+  it('失败轮同样能确认保存，但下一轮模型输入不保留孤立问题或部分回答', async () => {
+    const dir = await tempDir()
+    const failed = createSessionStore({
+      dir, model: 'm', tools: [],
+      callModel: async function* () {
+        yield finishWith('max_tokens', [{ type: 'text', text: '部分回答' }])
+      },
+    })
+    const first = accepted(await failed.submit({ sessionId: S1, turnId: T1, input: '旧问题' }))
+    expect((await first.outcome).status).toBe('failed')
+    const model = countingModel()
+    const next = createSessionStore({ dir, model: 'm', callModel: model.callModel, tools: [] })
+    expect(await next.query(S1, T1)).toMatchObject({ kind: 'failed', errorKind: 'invalid', confirmed: true })
+    const second = accepted(await next.submit({ sessionId: S1, turnId: T2, input: '新问题' }))
+    expect((await second.outcome).status).toBe('completed')
+    expect(model.requests.map((request) => request.messages)).toEqual([[{ role: 'user', content: '新问题' }]])
+  })
+
+  it('终同步暂停时并发查询：读到 completed 但 confirmed=false（observed 非确认）', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+
+    // 确定性时序：提交前放行 1 次——接收闸消耗后终局闸必然挂起，
+    // 不依赖「测试续跑比泵快」的微任务排序侥幸
+    ctl.allow(1)
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    await until(() => ctl.fsyncCount() >= 2) // 终批 sync 在途卡住（无工具轮次共 2 闸：接收闸+终局闸）
+    // 更稳的判据：等到最后一次 fsync 调用出现（终批）。此处直接查询——
+    // 写者还没确认，读者读到字节也不能算 confirmed
+    const q = await store.query(S1, T1)
+    if (q.kind === 'completed') {
+      expect(q.confirmed).toBe(false) // observed：读到了但没有持久性证据
+    } else {
+      // 终批还没落进可读区也是合法时序——那必须是 unfinished 而非 confirmed completed
+      expect(q.kind).toBe('unfinished')
+    }
+    ctl.resume()
+    await turn.outcome
+    // 完成后：凭据就位，confirmed 升级
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+  })
+
+  it('凭据发布失败：outcome 报 storage_error 而非 completed（发布失败不发 done），终态字节不回滚', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    ctl.failPublish()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    const outcome = await turn.outcome
+    // 发布失败=sync 失败：不能拿没有证据的终态报 completed
+    expect(outcome.status).toBe('storage_error')
+    expect(outcome).toMatchObject({
+      durableSeq: 4, // 日志已同步，但还不能对外确认
+      cause: { phase: 'publish', cause: { message: '凭据发布失败' } },
+    })
+    for await (const event of turn.events) {expect(event.type).not.toBe('done')}
+    // 字节不回滚：turn/end 仍在日志里（诚实性——写了就是写了），但查询只报 observed
+    const q = await store.query(S1, T1)
+    expect(q).toMatchObject({ kind: 'completed', confirmed: false })
+  })
+
+  it('旧终态缺凭据：补发失败不能报 ready，也不能先执行新轮；重试后只补凭据', async () => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const deps = { dir, model: 'm', callModel: model.callModel, tools: [] }
+    const ctl = controllableIo()
+    const store = createSessionStore({ ...deps, io: ctl.io })
+    ctl.failPublish()
+    const first = accepted(await store.submit({ sessionId: S1, turnId: T1, input: '中文' }))
+    expect((await first.outcome).status).toBe('storage_error')
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    const original = await readFile(file)
+    await expect(store.recover(S1)).rejects.toMatchObject({ phase: 'publish', durableSeq: 4 })
+    await expect(store.submit({ sessionId: S1, turnId: T2, input: 'new' })).rejects.toMatchObject({
+      reason: 'storage', durableSeq: 4, cause: { phase: 'publish' },
+    })
+    expect(model.requests).toHaveLength(1)
+    expect(await readCredential(dir, S1)).toBeNull()
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: false })
+
+    expect((await createSessionStore(deps).recover(S1)).kind).toBe('ready')
+    expect(await readCredential(dir, S1)).toMatchObject({
+      terminalSeq: 4,
+      byteBoundary: original.length,
+      prefixSha256: createHash('sha256').update(original).digest('hex'),
+    })
+    // 凭据已是最新：再次恢复不需要发布，即使发布通道仍然故障。
+    expect((await store.recover(S1)).kind).toBe('ready')
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+    expect(await readFile(file)).toEqual(original)
+  })
+
+  it('发布落后时显式提交新轮，旧终态必须在新一轮调用模型前得到确认', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    ctl.failPublish()
+    const deps = { dir, model: 'm', callModel: countingModel().callModel, tools: [] }
+    const first = accepted(await createSessionStore({ ...deps, io: ctl.io })
+      .submit({ sessionId: S1, turnId: T1, input: 'old' }))
+    expect((await first.outcome).status).toBe('storage_error')
+    const reader = createSessionStore(deps)
+    let prior
+    const next = createSessionStore({
+      ...deps,
+      callModel: async function* () {
+        prior = await reader.query(S1, T1)
+        yield* answerStream('new')
+      },
+    })
+    const turn = accepted(await next.submit({ sessionId: S1, turnId: T2, input: 'new' }))
+    expect((await turn.outcome).status).toBe('completed')
+    expect(prior).toMatchObject({ kind: 'completed', confirmed: true })
+  })
+
+  it('T2 启动不使 T1 降级：新轮在飞时 T1 仍 confirmed；T2 完成后双双 confirmed', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+
+    const t1 = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q1' }))
+    await t1.outcome
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+
+    // T2 在飞（卡接收 sync）：凭据仍停在 T1——T1 不降级。
+    // 票数账本（fsync-on-open 后）：T1 空卷无开闸、接收闸 1、终局闸 2；
+    // T2 非空卷开卷确权 3、接收闸 4——放行 1 票让开卷确权通过，接收闸必然挂起
+    ctl.allow(1)
+    const t2pending = store.submit({ sessionId: S1, turnId: T2, input: 'q2' })
+    await until(() => ctl.fsyncCount() >= 4) // 开卷确权已消耗，接收闸在途卡住
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+
+    ctl.resume()
+    const t2 = accepted(await t2pending)
+    await t2.outcome
+    // T2 完成：凭据前移覆盖两者
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+    expect(await store.query(S1, T2)).toMatchObject({ kind: 'completed', confirmed: true })
+  })
+
+  it('查询不占锁不挡新提交：轮次在飞时查询自如，后续提交不受影响', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    const model = countingModel()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: model.callModel, tools: [], io: ctl.io })
+
+    ctl.allow(1) // 首刷放行，之后挂起——轮次在飞
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    // 飞行中查询：unfinished 如实——且查询本身不持锁，不干扰写者
+    const q = await store.query(S1, T1)
+    // 在飞查询：write 先于 fsync——终态字节可能已可读（completed 但必为 unconfirmed），
+    // 也可能还没落笔（unfinished）。两种都合法；关键承诺是查询返回了且不持锁
+    if (q.kind === 'completed') {
+      expect(q.confirmed).toBe(false)
+    } else {
+      expect(q.kind).toBe('unfinished')
+    }
+    ctl.resume()
+    await turn.outcome
+    const t2 = accepted(await store.submit({ sessionId: S1, turnId: T2, input: 'q2' }))
+    await t2.outcome
+    expect(model.requests.length).toBe(2)
+  })
+})
+
+describe('session V9b 错误通道', () => {
+  it.each(['stat', 'open', 'fsync'] as const)('第二轮开卷 %s 失败：保留凭据位置、原始原因和两个文件', async (fault) => {
+    const dir = await tempDir()
+    const model = countingModel()
+    const deps = { dir, model: 'm', callModel: model.callModel, tools: [] }
+    const first = accepted(await createSessionStore(deps).submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    expect((await first.outcome).status).toBe('completed')
+    const file = join(dir, 'sessions', `${S1}.jsonl`)
+    const original = await readFile(file)
+    const proof = await readFile(credentialPath(dir, S1))
+    const error = Object.assign(new Error('read failed'), { code: 'EIO' })
+    const fail = async (): Promise<never> => {throw error}
+    const { io } = controllableIo()
+    const stat = fault === 'stat' ? vi.spyOn(fs, 'stat').mockRejectedValueOnce(error) : undefined
+    if (stat) {syncBuiltinESMExports()} else if (fault !== 'stat') {io[fault] = fail}
+    try {
+      const store = createSessionStore({ ...deps, io })
+      await expect(store.submit({ sessionId: S1, turnId: T2, input: 'new' })).rejects.toMatchObject({
+        name: 'SubmitError', reason: 'storage', durableSeq: 4,
+        cause: { name: 'StorageError', phase: 'open', cause: error },
+      })
+    } finally {
+      stat?.mockRestore()
+      if (stat) {syncBuiltinESMExports()}
+    }
+    expect(model.requests).toHaveLength(1)
+    expect(await readFile(file)).toEqual(original)
+    expect(await readFile(credentialPath(dir, S1))).toEqual(proof)
+    expect((await createSessionStore(deps).recover(S1)).kind).toBe('ready')
+  })
+
+  it('锁目录创建失败：报告存储故障，不虚报确认位置', async () => {
+    const dir = await tempDir()
+    await writeFile(join(dir, 'sessions'), 'not a directory')
+    const store = createSessionStore({ dir, model: 'm', callModel: countingModel().callModel, tools: [] })
+    const failure = await store.submit({ sessionId: S1, turnId: T1, input: 'q' }).catch((err: unknown) => err)
+    if (!(failure instanceof SubmitError)) {throw new Error('应通过提交错误通道返回', { cause: failure })}
+    expect(failure.reason).toBe('storage')
+    expect(failure.durableSeq).toBeUndefined()
+    expect(failure.cause).toMatchObject({ phase: 'open', cause: { code: 'ENOTDIR' } })
+    await expect(store.recover(S1)).rejects.toMatchObject({
+      name: 'StorageError', phase: 'open', cause: { code: 'ENOTDIR' },
+    })
+  })
+
+  it('运行结束关闭失败：保留已确认终态并归还写锁，宿主仍能看到关闭错误', async () => {
+    const dir = await tempDir()
+    const { io } = controllableIo()
+    const error = new Error('close failed')
+    io.open = async (file) => {
+      const handle = await realOpen(file, 'a')
+      const close = handle.close.bind(handle)
+      handle.close = async () => {await close(); throw error}
+      return handle
+    }
+    const deps = { dir, model: 'm', callModel: countingModel().callModel, tools: [] }
+    const store = createSessionStore({ ...deps, io })
+    const turn = accepted(await store.submit({ sessionId: S1, turnId: T1, input: 'q' }))
+    expect(await turn.outcome).toMatchObject({
+      status: 'storage_error', durableSeq: 4, cause: { phase: 'close', cause: error },
+    })
+    expect(await store.query(S1, T1)).toMatchObject({ kind: 'completed', confirmed: true })
+    expect((await createSessionStore(deps).recover(S1)).kind).toBe('ready')
+  })
+
+  it('不可序列化 options 是 invalid 不是 storage：参数错误不进存储通道', async () => {
+    const dir = await tempDir()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: countingModel().callModel, tools: [] })
+    await expect(
+      store.submit({ sessionId: S1, turnId: T1, input: 'q', options: { bad: 10n as unknown as number } }),
+    ).rejects.toMatchObject({ reason: 'invalid' })
+  })
+
+  it('接收失败携带 cause 与 durableSeq：错误可追溯（未知不填 0）', async () => {
+    const dir = await tempDir()
+    const ctl = controllableIo()
+    ctl.failWrite()
+    const store = createSessionStore({ dir, model: 'test-model', callModel: countingModel().callModel, tools: [], io: ctl.io })
+    try {
+      await store.submit({ sessionId: S1, turnId: T1, input: 'q' })
+      throw new Error('不应到达')
+    } catch (err) {
+      expect(err).toMatchObject({ reason: 'storage' })
+      expect((err as { cause?: unknown }).cause).toBeDefined()
+      // 写失败什么都没存上：durableSeq=0 是确知的值，应该填
+      expect((err as { durableSeq?: number }).durableSeq).toBe(0)
+      // 异常链穿透两层包装直抵 StorageError：phase 与原始原因在案（V9b）
+      const rejection = (err as { cause?: unknown }).cause as { cause?: unknown }
+      const storage = rejection?.cause as { phase?: string; cause?: unknown }
+      expect(storage?.phase).toBe('write')
+      expect(storage?.cause).toBeInstanceOf(Error)
+    }
   })
 })

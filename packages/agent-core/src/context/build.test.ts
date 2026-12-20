@@ -215,12 +215,51 @@ describe('buildContext 腐败抵抗（预置事件）', () => {
     if (!result.ok) {expect(result.reason).toContain('C1')}
   })
 
+  const matched = {
+    type: 'tool/result', ...baseTurn, stepId: 1, callId: 'C1', name: 'web_fetch',
+    content: '已执行', isError: false, durationMs: 1,
+  }
+  it.each([
+    { conflict: '轮次重叠', rows: [question, { ...question, turnId: T2 }] },
+    { conflict: '同一步重复助手消息', rows: [question, assistantWithCall, assistantWithCall, matched] },
+    { conflict: '配对后另有孤儿结果', rows: [question, assistantWithCall, matched, { ...matched, callId: 'C2' }] },
+  ])('$conflict：不能静默选取一份历史发送', ({ rows }) => {
+    const log = createMemoryLog()
+    preset(log, rows)
+    expect(buildContext(log.events, stepSnapshot(log.lastSeq)).ok).toBe(false)
+  })
+
   it('结果对不上调用 → 阻止请求', () => {
     const log = createMemoryLog()
     preset(log, [
       question,
       assistantWithCall,
       { type: 'tool/result', ...baseTurn, stepId: 1, callId: 'C9', name: 'web_fetch', content: 'x', isError: false, durationMs: 1 },
+    ])
+    expect(buildContext(log.events, stepSnapshot(log.lastSeq)).ok).toBe(false)
+  })
+
+  it.each([
+    ['其他会话', { sessionId: '55555555-5555-4555-8555-555555555555' }],
+    ['其他轮次', { turnId: T2 }],
+    ['其他工具', { name: 'other' }],
+  ] as const)('%s 的同号结果不能填上当前调用', (_, other) => {
+    const log = createMemoryLog()
+    preset(log, [question, assistantWithCall])
+    log.append({
+      type: 'tool/result', ...baseTurn, stepId: 1, callId: 'C1', name: 'web_fetch',
+      content: '不属于这一调用的内容', isError: false, durationMs: 1, ...other,
+    })
+    expect(buildContext(log.events, stepSnapshot(log.lastSeq)).ok).toBe(false)
+  })
+
+  it('重复声明不能复用同一份结果', () => {
+    const log = createMemoryLog()
+    const call = toolUse('C1', 'https://a.example')
+    preset(log, [
+      question,
+      { ...assistantWithCall, message: { role: 'assistant', content: [call, call] } },
+      { type: 'tool/result', ...baseTurn, stepId: 1, callId: 'C1', name: 'web_fetch', content: 'x', isError: false, durationMs: 1 },
     ])
     expect(buildContext(log.events, stepSnapshot(log.lastSeq)).ok).toBe(false)
   })
@@ -275,6 +314,41 @@ describe('buildContext 腐败抵抗（预置事件）', () => {
     ])
   })
 
+
+  it('跨步骤复用同一 callId：两步独立配对互不串味（#27 验收①）', () => {
+    const log = createMemoryLog()
+    // 步 1 与步 2 都调 C1，各自有自己的结果——按 (步骤, 调用号) 配对
+    preset(log, [
+      question,
+      assistantWithCall, // 步 1 调 C1
+      { type: 'tool/result', ...baseTurn, stepId: 1, callId: 'C1', name: 'web_fetch', content: '步一结果', isError: false, durationMs: 1 },
+      { ...assistantWithCall, stepId: 2 }, // 步 2 又调 C1
+      { type: 'tool/result', ...baseTurn, stepId: 2, callId: 'C1', name: 'web_fetch', content: '步二结果', isError: false, durationMs: 1 },
+    ])
+    const built = buildContext(log.events, stepSnapshot(log.lastSeq))
+    expect(built.ok).toBe(true)
+    if (!built.ok) {return}
+    // 两轮调用各自配对自己的结果：步 1 配「步一结果」，步 2 配「步二结果」
+    const resultBlocks = built.input.messages
+      .filter((m) => m.role === 'user' && Array.isArray(m.content))
+      .flatMap((m) => (m.content as Array<{ type: string; content?: string }>))
+      .filter((b) => b.type === 'tool_result')
+      .map((b) => b.content)
+    expect(resultBlocks).toEqual(['步一结果', '步二结果'])
+  })
+
+  it('跨步同号腐败检测：步 2 缺结果时，步 1 的结果不顶账——组装拒绝（#27 验收①）', () => {
+    const log = createMemoryLog()
+    preset(log, [
+      question,
+      assistantWithCall, // 步 1 调 C1 且有结果
+      { type: 'tool/result', ...baseTurn, stepId: 1, callId: 'C1', name: 'web_fetch', content: '步一结果', isError: false, durationMs: 1 },
+      { ...assistantWithCall, stepId: 2 }, // 步 2 又调 C1——没有结果（恢复没补的腐败现场）
+    ])
+    const built = buildContext(log.events, stepSnapshot(log.lastSeq))
+    expect(built.ok).toBe(false) // 缺口必须显形：静默顶账会把「没做」当「做了」
+  })
+
   it('孤立问题不回传：零产出的失败轮整个消失，成功轮不受影响', () => {
     const log = createMemoryLog()
     preset(log, [
@@ -291,5 +365,64 @@ describe('buildContext 腐败抵抗（预置事件）', () => {
     if (!built.ok) {return}
     expect(JSON.stringify(built.input.messages)).not.toContain('没来得及回答的问题')
     expect(built.input.messages).toEqual([{ role: 'user', content: '后来的问题' }])
+  })
+})
+
+describe('历史过滤：未完成的回答不能变成下一轮上下文', () => {
+  const first = { sessionId: S1, turnId: T1 }
+  const second = { sessionId: S1, turnId: T2 }
+  const stepSnap = (turnId: string, cutoff: number, stepId = 1): Extract<SessionEvent, { type: 'step/start' }> => ({
+    type: 'step/start', seq: cutoff + 1, ts: '', sessionId: S1, turnId, stepId,
+    model: 'm', historyCutoffSeq: cutoff, tools: [], options: {},
+  })
+
+  it.each(['interrupted', 'failed'] as const)('%s 无工具轮：问题和未交付回答一起排除', (status) => {
+    const log = createMemoryLog()
+    log.append({ type: 'turn/start', ...first, input: '第一个问题' })
+    log.append(stepSnap(T1, log.lastSeq))
+    log.append({
+      type: 'assistant/message', ...first, stepId: 1, stopReason: status === 'failed' ? 'max_tokens' : 'end_turn',
+      durationMs: 1, firstTextMs: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: '从未交付给用户的回答' }] },
+    })
+    log.append({
+      type: 'turn/end', ...first, status,
+      error: { kind: status === 'failed' ? 'invalid' : 'process_interrupted', message: 'x' },
+    })
+    log.append({ type: 'turn/start', ...second, input: '第二个问题' })
+    const built = buildContext(log.events, stepSnap(T2, log.lastSeq))
+    expect(built).toMatchObject({ ok: true, input: { messages: [{ role: 'user', content: '第二个问题' }] } })
+  })
+
+  it('保留完成轮、已配对的工具与原问题，排除中断前最后一条纯文本', () => {
+    const log = createMemoryLog()
+    const answer: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: '交付过的回答' }] }
+    const call: AssistantMessage = { role: 'assistant', content: [toolUse('c1', 'u')] }
+    const tool = { ...second, stepId: 1, callId: 'c1', name: 'web_fetch' }
+    const third = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    log.append({ type: 'turn/start', ...first, input: '第一个问题' })
+    log.append(stepSnap(T1, log.lastSeq))
+    log.append({ type: 'assistant/message', ...first, stepId: 1, stopReason: 'end_turn', durationMs: 1, firstTextMs: 1, message: answer })
+    log.append({ type: 'turn/end', ...first, status: 'completed', answer: '交付过的回答' })
+    log.append({ type: 'turn/start', ...second, input: '带工具的问题' })
+    log.append(stepSnap(T2, log.lastSeq))
+    log.append({ type: 'assistant/message', ...second, stepId: 1, stopReason: 'tool_use', durationMs: 1, firstTextMs: null, message: call })
+    log.append({ type: 'tool/start', ...tool, input: { url: 'u' } })
+    log.append({ type: 'tool/result', ...tool, content: '工具事实结果', isError: false, durationMs: 1 })
+    log.append(stepSnap(T2, log.lastSeq, 2))
+    log.append({
+      type: 'assistant/message', ...second, stepId: 2, stopReason: 'end_turn', durationMs: 1, firstTextMs: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: '未提交的总结' }] },
+    })
+    log.append({ type: 'turn/end', ...second, status: 'interrupted', error: { kind: 'process_interrupted', message: 'x' } })
+    log.append({ type: 'turn/start', sessionId: S1, turnId: third, input: '第三个问题' })
+    const built = buildContext(log.events, stepSnap(third, log.lastSeq))
+    if (!built.ok) {throw new Error(built.reason)}
+    expect(built.input.messages).toEqual([
+      { role: 'user', content: '第一个问题' }, answer,
+      { role: 'user', content: '带工具的问题' }, call,
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: '工具事实结果' }] },
+      { role: 'user', content: '第三个问题' },
+    ])
   })
 })
